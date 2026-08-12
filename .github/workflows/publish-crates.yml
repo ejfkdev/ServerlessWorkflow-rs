@@ -1,5 +1,9 @@
 # Reusable workflow to publish crates to crates.io
 # Triggered by the release workflow after a successful release
+#
+# Idempotent: the version is read from the workspace Cargo.toml at run time;
+# if the crate version already exists on crates.io the step succeeds without
+# publishing (safe for re-runs and re-tagged releases).
 name: Publish to crates.io
 
 on:
@@ -21,21 +25,31 @@ jobs:
       - name: Publish swf-core
         shell: bash
         run: |
-          # Idempotent: skip if version is already published
-          if cargo search --limit 1 swf-core 2>/dev/null | grep -q "1.0.0-alpha13"; then
-            echo "swf-core 1.0.0-alpha13 is already published, skipping"
-            exit 0
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "Publishing swf-core $VERSION"
+          if cargo search --limit 1 swf-core 2>/dev/null | grep -q "swf-core = \"$VERSION\""; then
+            echo "swf-core $VERSION is already published, skipping"
+          else
+            output=$(cargo publish -p swf-core --registry crates-io --allow-dirty 2>&1)
+            status=$?
+            echo "$output"
+            if [ $status -ne 0 ]; then
+              if echo "$output" | grep -q "already exists"; then
+                echo "swf-core $VERSION already exists on crates.io, continuing"
+              else
+                exit $status
+              fi
+            fi
           fi
-          cargo publish -p swf-core --registry crates-io --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       - name: Wait for crates.io index to sync
         shell: bash
         run: |
-          # Poll until swf-core alpha13 is visible in the local cargo index
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           for i in {1..60}; do
-            if cargo search --limit 1 swf-core 2>/dev/null | grep -q "1.0.0-alpha13"; then
-              echo "swf-core alpha13 is available in the local index"
+            if cargo search --limit 1 swf-core 2>/dev/null | grep -q "swf-core = \"$VERSION\""; then
+              echo "swf-core $VERSION is available in the local index"
               exit 0
             fi
             echo "Waiting for index sync... ($i/60)"
@@ -56,19 +70,31 @@ jobs:
       - name: Publish swf-builders
         shell: bash
         run: |
-          if cargo search --limit 1 swf-builders 2>/dev/null | grep -q "1.0.0-alpha13"; then
-            echo "swf-builders 1.0.0-alpha13 is already published, skipping"
-            exit 0
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "Publishing swf-builders $VERSION"
+          if cargo search --limit 1 swf-builders 2>/dev/null | grep -q "swf-builders = \"$VERSION\""; then
+            echo "swf-builders $VERSION is already published, skipping"
+          else
+            output=$(cargo publish -p swf-builders --registry crates-io --allow-dirty 2>&1)
+            status=$?
+            echo "$output"
+            if [ $status -ne 0 ]; then
+              if echo "$output" | grep -q "already exists"; then
+                echo "swf-builders $VERSION already exists on crates.io, continuing"
+              else
+                exit $status
+              fi
+            fi
           fi
-          cargo publish -p swf-builders --registry crates-io --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       - name: Wait for crates.io index to sync
         shell: bash
         run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           for i in {1..60}; do
-            if cargo search --limit 1 swf-builders 2>/dev/null | grep -q "1.0.0-alpha13"; then
-              echo "swf-builders alpha13 is available in the local index"
+            if cargo search --limit 1 swf-builders 2>/dev/null | grep -q "swf-builders = \"$VERSION\""; then
+              echo "swf-builders $VERSION is available in the local index"
               exit 0
             fi
             echo "Waiting for index sync... ($i/60)"
@@ -89,19 +115,31 @@ jobs:
       - name: Publish swf-runtime
         shell: bash
         run: |
-          if cargo search --limit 1 swf-runtime 2>/dev/null | grep -q "1.0.0-alpha13"; then
-            echo "swf-runtime 1.0.0-alpha13 is already published, skipping"
-            exit 0
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "Publishing swf-runtime $VERSION"
+          if cargo search --limit 1 swf-runtime 2>/dev/null | grep -q "swf-runtime = \"$VERSION\""; then
+            echo "swf-runtime $VERSION is already published, skipping"
+          else
+            output=$(cargo publish -p swf-runtime --registry crates-io --allow-dirty 2>&1)
+            status=$?
+            echo "$output"
+            if [ $status -ne 0 ]; then
+              if echo "$output" | grep -q "already exists"; then
+                echo "swf-runtime $VERSION already exists on crates.io, continuing"
+              else
+                exit $status
+              fi
+            fi
           fi
-          cargo publish -p swf-runtime --registry crates-io --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       - name: Wait for crates.io index to sync
         shell: bash
         run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           for i in {1..60}; do
-            if cargo search --limit 1 swf-runtime 2>/dev/null | grep -q "1.0.0-alpha13"; then
-              echo "swf-runtime alpha13 is available in the local index"
+            if cargo search --limit 1 swf-runtime 2>/dev/null | grep -q "swf-runtime = \"$VERSION\""; then
+              echo "swf-runtime $VERSION is available in the local index"
               exit 0
             fi
             echo "Waiting for index sync... ($i/60)"
@@ -122,12 +160,21 @@ jobs:
       - name: Publish swf-cli
         shell: bash
         run: |
-          # swf-cli may be multiple versions behind; check the *latest* version on crates.io
-          # against the one we're trying to publish, only skip if alpha13 is already there
-          if cargo search --limit 1 swf-cli 2>/dev/null | grep -q "1.0.0-alpha13"; then
-            echo "swf-cli 1.0.0-alpha13 is already published, skipping"
-            exit 0
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "Publishing swf-cli $VERSION"
+          if cargo search --limit 1 swf-cli 2>/dev/null | grep -q "swf-cli = \"$VERSION\""; then
+            echo "swf-cli $VERSION is already published, skipping"
+          else
+            output=$(cargo publish -p swf-cli --registry crates-io --allow-dirty 2>&1)
+            status=$?
+            echo "$output"
+            if [ $status -ne 0 ]; then
+              if echo "$output" | grep -q "already exists"; then
+                echo "swf-cli $VERSION already exists on crates.io, continuing"
+              else
+                exit $status
+              fi
+            fi
           fi
-          cargo publish -p swf-cli --registry crates-io --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
