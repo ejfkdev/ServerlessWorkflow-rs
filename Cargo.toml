@@ -8,8 +8,8 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-alpha13"
-description = "Rust SDK for the Serverless Workflow DSL specification v1.0.0"
+version = "1.0.0-alpha14"
+description = "Rust SDK for the Serverless Workflow DSL specification v1.0.3"
 authors = ["The Serverless Workflow Authors <cncf.serverless.workflow@gmail.com>"]
 license = "Apache-2.0"
 homepage = "https://serverlessworkflow.io"
