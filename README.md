@@ -24,8 +24,11 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-swf_core = "1.0.0-alpha14"
-swf_runtime = "1.0.0-alpha14"
+# Prerelease note: pin exact versions — the prerelease identifiers
+# (alpha7..alpha9) do not sort numerically, so caret requirements can
+# resolve to the wrong version.
+swf_core = "=1.0.0-alpha14"
+swf_runtime = "=1.0.0-alpha14"
 ```
 
 ### Parse and run a workflow from YAML
