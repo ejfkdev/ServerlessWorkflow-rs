@@ -162,12 +162,19 @@ impl std::error::Error for WorkflowError {}
 
 impl fmt::Display for WorkflowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Fall back to the error title when no detail message is set
+        // (raised errors commonly carry only a title).
+        let detail = if self.fields.message.is_empty() {
+            self.fields.title.clone().unwrap_or_default()
+        } else {
+            self.fields.message.clone()
+        };
         write!(
             f,
             "{} error in task '{}': {}",
             self.kind.as_str(),
             self.fields.task,
-            self.fields.message
+            detail
         )
     }
 }

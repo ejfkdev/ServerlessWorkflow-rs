@@ -27,6 +27,14 @@ impl ListenTaskDefinitionBuilder {
         self.task.listen.to = strategy;
         self
     }
+
+    /// Sets how events are read during the listen operation.
+    ///
+    /// Supported values are 'data' (default), 'envelope' and 'raw'.
+    pub fn read(&mut self, mode: &str) -> &mut Self {
+        self.task.listen.read = Some(mode.to_string());
+        self
+    }
 }
 
 impl_task_definition_builder_base!(ListenTaskDefinitionBuilder, task, |v| {

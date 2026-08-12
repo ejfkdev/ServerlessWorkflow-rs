@@ -510,4 +510,122 @@ mod unit_tests {
             wait_duration
         );
     }
+
+    #[test]
+    fn build_workflow_with_schedule_cron() {
+        let workflow = WorkflowBuilder::new()
+            .use_dsl("1.0.3")
+            .with_name("scheduled-workflow")
+            .use_schedule(|s| {
+                s.cron("0 0 * * *");
+            })
+            .build();
+        let schedule = workflow.schedule.expect("schedule should be set");
+        assert_eq!(schedule.cron, Some("0 0 * * *".to_string()));
+        assert!(schedule.on.is_none());
+        assert!(schedule.read.is_none());
+    }
+
+    #[test]
+    fn build_workflow_with_schedule_every_and_after() {
+        let workflow = WorkflowBuilder::new()
+            .use_schedule(|s| {
+                s.every(Duration {
+                    minutes: Some(30),
+                    ..Default::default()
+                })
+                .after(Duration {
+                    seconds: Some(5),
+                    ..Default::default()
+                });
+            })
+            .build();
+        let schedule = workflow.schedule.expect("schedule should be set");
+        assert!(schedule.every.is_some());
+        assert!(schedule.after.is_some());
+    }
+
+    #[test]
+    fn build_workflow_with_schedule_on_one_and_read() {
+        // Spec 1.0.3: schedule.read is only valid together with schedule.on
+        let workflow = WorkflowBuilder::new()
+            .use_schedule(|s| {
+                s.on_one(|f| {
+                    f.with("type", json!("com.example.order.created"));
+                })
+                .read("envelope");
+            })
+            .build();
+        let schedule = workflow.schedule.expect("schedule should be set");
+        assert!(schedule.on.is_some());
+        assert_eq!(schedule.read, Some("envelope".to_string()));
+        let strategy = schedule.on.unwrap();
+        let filter = strategy.one.expect("one filter should be set");
+        assert_eq!(
+            filter.with.unwrap().get("type"),
+            Some(&json!("com.example.order.created"))
+        );
+    }
+
+    #[test]
+    fn build_workflow_with_schedule_on_all_and_read() {
+        let workflow = WorkflowBuilder::new()
+            .use_schedule(|s| {
+                s.on_all(|filters| {
+                    filters.filter(|f| {
+                        f.with("type", json!("com.example.a"));
+                    });
+                    filters.filter(|f| {
+                        f.with("type", json!("com.example.b"));
+                    });
+                })
+                .read("data");
+            })
+            .build();
+        let schedule = workflow.schedule.expect("schedule should be set");
+        let strategy = schedule.on.expect("on should be set");
+        let all = strategy.all.expect("all filters should be set");
+        assert_eq!(all.len(), 2);
+        assert_eq!(schedule.read, Some("data".to_string()));
+    }
+
+    #[test]
+    fn build_workflow_with_schedule_on_any() {
+        let workflow = WorkflowBuilder::new()
+            .use_schedule(|s| {
+                s.on_any(|filters| {
+                    filters.filter(|f| {
+                        f.with("type", json!("com.example.a"));
+                    });
+                })
+                .read("raw");
+            })
+            .build();
+        let schedule = workflow.schedule.expect("schedule should be set");
+        let strategy = schedule.on.expect("on should be set");
+        assert!(strategy.any.is_some());
+        assert_eq!(schedule.read, Some("raw".to_string()));
+    }
+
+    #[test]
+    fn build_workflow_with_listen_read_mode() {
+        let workflow = WorkflowBuilder::new()
+            .do_("listenTask", |t| {
+                t.listen()
+                    .to(|f| {
+                        f.with("type", json!("com.example.test"));
+                    })
+                    .read("envelope");
+            })
+            .build();
+        if let TaskDefinition::Listen(listen) = workflow
+            .do_
+            .get(&"listenTask".to_string())
+            .expect("listenTask should exist")
+        {
+            assert_eq!(listen.listen.read, Some("envelope".to_string()));
+        } else {
+            panic!("expected listen task");
+        }
+    }
 }

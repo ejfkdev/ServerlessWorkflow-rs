@@ -12,6 +12,7 @@ pub mod runner;
 pub mod secret;
 pub mod status;
 
+pub(crate) mod event_matching;
 pub(crate) mod expression;
 pub(crate) mod json_pointer;
 pub(crate) mod json_schema;

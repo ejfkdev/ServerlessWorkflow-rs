@@ -52,8 +52,9 @@ async fn test_runner_listen_to_any() {
 
     let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
     let output = runner.run(json!({"initial": "value"})).await.unwrap();
-    // Listen with any: [] matches any event
-    assert_eq!(output["data"], json!("hello"));
+    // Listen with any: [] matches any event; per spec the listen output is
+    // always an array of the consumed events
+    assert_eq!(output[0]["data"], json!("hello"));
 }
 
 // === Workflow output.as expression ===
@@ -99,7 +100,7 @@ do:
     let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
     let output = runner.run(json!({})).await.unwrap();
     // Listen with until: false consumes one event then stops
-    assert_eq!(output["temperature"], json!(37.5));
+    assert_eq!(output[0]["temperature"], json!(37.5));
 }
 
 #[tokio::test]
@@ -161,7 +162,7 @@ do:
           any:
             - with:
                 type: com.fake-hospital.vitals.measurements.temperature
-        until: .temperature > 38
+        until: . | any(.temperature > 38)
       foreach:
         item: event
         do:
@@ -297,7 +298,7 @@ do:
     let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
     let output = runner.run(json!({})).await.unwrap();
     // Should return the matched event's data
-    assert_eq!(output["temperature"], json!(39.5));
+    assert_eq!(output[0]["temperature"], json!(39.5));
 }
 
 // === Listen with data filter - non-matching event is skipped ===
@@ -350,7 +351,7 @@ do:
     let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
     let output = runner.run(json!({})).await.unwrap();
     // Should return the matching event's data (temperature=40), not the non-matching one
-    assert_eq!(output["temperature"], json!(40));
+    assert_eq!(output[0]["temperature"], json!(40));
 }
 
 // === Listen with data filter using $input variable ===
@@ -397,8 +398,205 @@ do:
     let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
     // Pass threshold=38 in the workflow input
     let output = runner.run(json!({"threshold": 38})).await.unwrap();
-    assert_eq!(output["temperature"], json!(39));
+    assert_eq!(output[0]["temperature"], json!(39));
 }
 
 // === Run shell: simple echo with return all ===
 // Matches Java SDK's touch-cat.yaml pattern
+
+// === Correlation (ported from Java SDK's CorrelationTest) ===
+
+#[tokio::test]
+async fn test_runner_listen_correlate_match() {
+    // Java SDK CorrelationTest.testCorrelateMatch: the event's correlation
+    // value (from .data.patientId) matches the expectation (.id evaluated
+    // against the transformed workflow input), so the instance completes.
+    use crate::events::{CloudEvent, InMemoryEventBus};
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let yaml_str = std::fs::read_to_string(testdata("listen_correlate.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+
+    let bus_clone = bus.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.admitted",
+                json!({"patientId": "P123", "name": "John"}),
+            ))
+            .await;
+    });
+
+    let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
+    let output = runner.run(json!({"patientId": "P123"})).await.unwrap();
+
+    // The listen output is the list of consumed event data
+    let arr = output.as_array().expect("expected array output");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["patientId"], json!("P123"));
+}
+
+#[tokio::test]
+async fn test_runner_listen_correlate_no_match() {
+    // Java SDK CorrelationTest.testCorrelateNoMatch: a mismatched correlation
+    // value keeps the instance waiting; the workflow must not complete.
+    use crate::events::{CloudEvent, InMemoryEventBus};
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let yaml_str = std::fs::read_to_string(testdata("listen_correlate.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+
+    let bus_clone = bus.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.admitted",
+                json!({"patientId": "P456", "name": "Jane"}),
+            ))
+            .await;
+    });
+
+    let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        runner.run(json!({"patientId": "P123"})),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "workflow must stay waiting when the correlation does not match"
+    );
+}
+
+#[tokio::test]
+async fn test_runner_listen_correlate_no_expect_match() {
+    // Java SDK CorrelationTest.testCorrelateNoExpectMatch: without expect,
+    // the first event carrying the correlation key completes the instance.
+    use crate::events::{CloudEvent, InMemoryEventBus};
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let yaml_str = std::fs::read_to_string(testdata("listen_correlate_no_expect.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+
+    let bus_clone = bus.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.admitted",
+                json!({"patientId": "P123", "name": "John"}),
+            ))
+            .await;
+    });
+
+    let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
+    let output = runner.run(json!({})).await.unwrap();
+    let arr = output.as_array().expect("expected array output");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["patientId"], json!("P123"));
+}
+
+#[tokio::test]
+async fn test_runner_listen_correlate_no_expect_skips_keyless_events() {
+    // Java SDK CorrelationTest.testCorrelateNoExpectMismatchThenMatch: events
+    // without the correlation key are ignored; the first event with the key
+    // completes the instance.
+    use crate::events::{CloudEvent, InMemoryEventBus};
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let yaml_str = std::fs::read_to_string(testdata("listen_correlate_no_expect.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+
+    let bus_clone = bus.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // No patientId in this event: it must be ignored
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.admitted",
+                json!({"name": "NoKey"}),
+            ))
+            .await;
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.admitted",
+                json!({"patientId": "P789", "name": "John"}),
+            ))
+            .await;
+    });
+
+    let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
+    let output = runner.run(json!({})).await.unwrap();
+    let arr = output.as_array().expect("expected array output");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["patientId"], json!("P789"));
+}
+
+#[tokio::test]
+async fn test_runner_listen_correlate_learned_expectation_rejects_mismatch() {
+    // Without expect, the first extracted value becomes the expectation:
+    // later events with a different correlation value are ignored.
+    use crate::events::{CloudEvent, InMemoryEventBus};
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let workflow: WorkflowDefinition = serde_yaml::from_str(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: listen-correlate-learned
+  version: '0.1.0'
+do:
+  - waitForPatient:
+      listen:
+        to:
+          all:
+            - with:
+                type: com.example.hospital.patient.admitted
+              correlate:
+                patientId:
+                  from: .data.patientId
+            - with:
+                type: com.example.hospital.patient.discharged
+              correlate:
+                patientId:
+                  from: .data.patientId
+"#,
+    )
+    .unwrap();
+
+    let bus_clone = bus.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // First event learns patientId = P123
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.admitted",
+                json!({"patientId": "P123"}),
+            ))
+            .await;
+        // Mismatched correlation value: ignored
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.discharged",
+                json!({"patientId": "P456"}),
+            ))
+            .await;
+        // Matching correlation value: completes the 'all' strategy
+        bus_clone
+            .publish(CloudEvent::new(
+                "com.example.hospital.patient.discharged",
+                json!({"patientId": "P123"}),
+            ))
+            .await;
+    });
+
+    let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
+    let output = runner.run(json!({})).await.unwrap();
+    let arr = output.as_array().expect("expected array output");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["patientId"], json!("P123"));
+    assert_eq!(arr[1]["patientId"], json!("P123"));
+}

@@ -801,3 +801,143 @@ do:
 }
 
 // ---- CallHandler and RunHandler Tests ----
+
+// === Sub-workflow input variants (ported from Java SDK's SubWorkflowTest) ===
+
+#[tokio::test]
+async fn test_runner_sub_workflow_blank_input() {
+    // Java SubWorkflowTest.setBlankInputTest: parent invokes child without
+    // any instance input.
+    let parent_yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: hello-world-parent
+  version: '1.0.0'
+do:
+  - sayHello:
+      run:
+        workflow:
+          namespace: test
+          name: hello-world-child
+          version: '1.0.0'
+"#;
+    let child_yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: hello-world-child
+  version: '1.0.0'
+do:
+  - updateUser:
+      set:
+        greeting: helloWorld
+        counter: 1
+"#;
+    let parent: WorkflowDefinition = serde_yaml::from_str(parent_yaml).unwrap();
+    let child: WorkflowDefinition = serde_yaml::from_str(child_yaml).unwrap();
+    let runner = WorkflowRunner::new(parent)
+        .unwrap()
+        .with_sub_workflow(child);
+    let output = runner.run(json!(null)).await.unwrap();
+    assert_eq!(output["counter"], json!(1));
+    assert_eq!(output["greeting"], json!("helloWorld"));
+}
+
+#[tokio::test]
+async fn test_runner_sub_workflow_string_input() {
+    // Java SubWorkflowTest.setStringInputTest: the parent instance input is a
+    // plain string; the child ignores it and produces its own output.
+    let parent_yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: hello-world-parent
+  version: '1.0.0'
+do:
+  - sayHello:
+      run:
+        workflow:
+          namespace: test
+          name: hello-world-child
+          version: '1.0.0'
+"#;
+    let child_yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: hello-world-child
+  version: '1.0.0'
+do:
+  - updateUser:
+      set:
+        greeting: helloWorld
+        counter: 1
+"#;
+    let parent: WorkflowDefinition = serde_yaml::from_str(parent_yaml).unwrap();
+    let child: WorkflowDefinition = serde_yaml::from_str(child_yaml).unwrap();
+    let runner = WorkflowRunner::new(parent)
+        .unwrap()
+        .with_sub_workflow(child);
+    let output = runner.run(json!("Tested")).await.unwrap();
+    assert_eq!(output["counter"], json!(1));
+    assert_eq!(output["greeting"], json!("helloWorld"));
+}
+
+#[tokio::test]
+async fn test_runner_sub_workflows_chained() {
+    // Java SubWorkflowTest.runSubWorkflowsFromDslTest: two chained subflows;
+    // the second increments the counter set by the first.
+    let child_yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: org.acme
+  name: childFlow
+  version: '1.0.0'
+do:
+  - update:
+      set:
+        counter: 1
+        greeting: helloWorld
+"#;
+    let update_yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: org.acme
+  name: updateFlow
+  version: '1.0.0'
+do:
+  - update:
+      set: '${ $input + {counter: (.counter + 1)} }'
+"#;
+    let parent_yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: org.acme
+  name: parentFlow
+  version: '1.0.0'
+do:
+  - runChild:
+      run:
+        workflow:
+          namespace: org.acme
+          name: childFlow
+          version: '1.0.0'
+  - runUpdate:
+      run:
+        workflow:
+          namespace: org.acme
+          name: updateFlow
+          version: '1.0.0'
+"#;
+    let parent: WorkflowDefinition = serde_yaml::from_str(parent_yaml).unwrap();
+    let child: WorkflowDefinition = serde_yaml::from_str(child_yaml).unwrap();
+    let update: WorkflowDefinition = serde_yaml::from_str(update_yaml).unwrap();
+    let runner = WorkflowRunner::new(parent)
+        .unwrap()
+        .with_sub_workflow(child)
+        .with_sub_workflow(update);
+    let output = runner.run(json!({})).await.unwrap();
+    assert_eq!(output["counter"], json!(2));
+    assert_eq!(output["greeting"], json!("helloWorld"));
+}

@@ -101,8 +101,9 @@ async fn test_runner_set_listen_to_any() {
 
     let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
     let output = runner.run(json!({})).await.unwrap();
-    // Listen with any: [] matches any event, returns event data
-    assert_eq!(output["triggered"], json!(true));
+    // Listen with any: [] matches any event; per spec the listen output is
+    // always an array of the consumed events
+    assert_eq!(output[0]["triggered"], json!(true));
 }
 
 // === Shell: missing command ===
@@ -827,8 +828,8 @@ do:
 
     let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
     let output = runner.run(json!({})).await.unwrap();
-    // Listen task now returns event data (single event → just the data)
-    assert_eq!(output["doctor"], json!("available"));
+    // Listen output is an array of consumed events (spec 1.0.3)
+    assert_eq!(output[0]["doctor"], json!("available"));
 }
 
 // === For sum with export.as context accumulation ===

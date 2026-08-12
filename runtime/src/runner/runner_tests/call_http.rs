@@ -1819,3 +1819,446 @@ async fn test_runner_call_http_output_as_expr() {
     assert_eq!(output["id"], json!(42));
     assert_eq!(output["petName"], json!("Pet 42"));
 }
+
+// === OAuth2 token exchange + JWT client auth (ported from Java SDK's OAuthHTTPWorkflowDefinitionTest) ===
+
+#[tokio::test]
+async fn test_runner_call_http_oauth2_token_exchange() {
+    // Java OAuthHTTPWorkflowDefinitionTest.testOAuthTokenExchangeSubjectActorWorkflowExecution:
+    // the token-exchange grant sends subject_token/actor_token parameters.
+    use std::sync::Mutex;
+
+    let captured: Arc<Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let captured_clone = captured.clone();
+
+    let token_endpoint = warp::path("oauth2")
+        .and(warp::path("token"))
+        .and(warp::post())
+        .and(warp::body::form::<std::collections::HashMap<String, String>>())
+        .map(move |params: std::collections::HashMap<String, String>| {
+            *captured_clone.lock().unwrap() = params.clone();
+            warp::reply::json(&serde_json::json!({
+                "access_token": "exchanged-token",
+                "token_type": "Bearer"
+            }))
+        });
+
+    let protected_endpoint = warp::path("protected")
+        .and(warp::header::optional("Authorization"))
+        .map(|auth: Option<String>| match auth {
+            Some(val) if val == "Bearer exchanged-token" => {
+                warp::reply::json(&serde_json::json!({"data": "ok"})).into_response()
+            }
+            _ => warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({"error": "unauthorized"})),
+                warp::http::StatusCode::UNAUTHORIZED,
+            )
+            .into_response(),
+        });
+
+    let port = start_mock_server(token_endpoint.or(protected_endpoint));
+
+    let yaml_str = format!(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: oauth2-token-exchange
+  version: '0.1.0'
+use:
+  authentications:
+    exchangeAuth:
+      oauth2:
+        authority: http://localhost:{}
+        endpoints:
+          token: /oauth2/token
+        grant: urn:ietf:params:oauth:grant-type:token-exchange
+        subject:
+          token: ${{ .subjectToken }}
+          type: urn:ietf:params:oauth:token-type:access_token
+        actor:
+          token: ${{ .actorToken }}
+          type: urn:ietf:params:oauth:token-type:access_token
+do:
+  - getSecret:
+      call: http
+      with:
+        method: get
+        endpoint:
+          uri: http://localhost:{}/protected
+          authentication:
+            use: exchangeAuth
+"#,
+        port, port
+    );
+    let output = run_workflow_yaml(
+        &yaml_str,
+        json!({"subjectToken": "subject-123", "actorToken": "actor-456"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output["data"], json!("ok"));
+
+    let params = captured.lock().unwrap();
+    assert_eq!(
+        params.get("grant_type").map(|s| s.as_str()),
+        Some("urn:ietf:params:oauth:grant-type:token-exchange")
+    );
+    assert_eq!(
+        params.get("subject_token").map(|s| s.as_str()),
+        Some("subject-123")
+    );
+    assert_eq!(
+        params.get("subject_token_type").map(|s| s.as_str()),
+        Some("urn:ietf:params:oauth:token-type:access_token")
+    );
+    assert_eq!(
+        params.get("actor_token").map(|s| s.as_str()),
+        Some("actor-456")
+    );
+    assert_eq!(
+        params.get("actor_token_type").map(|s| s.as_str()),
+        Some("urn:ietf:params:oauth:token-type:access_token")
+    );
+}
+
+#[tokio::test]
+async fn test_runner_call_http_oauth2_client_secret_jwt() {
+    // Java OAuthHTTPWorkflowDefinitionTest.testOAuthClientSecretJwtClientCredentialsWorkflowExecution:
+    // client_secret_jwt authenticates with a client_assertion and no client_secret.
+    use std::sync::Mutex;
+
+    let captured: Arc<Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let captured_clone = captured.clone();
+
+    let token_endpoint = warp::path("oauth2")
+        .and(warp::path("token"))
+        .and(warp::post())
+        .and(warp::body::form::<std::collections::HashMap<String, String>>())
+        .map(move |params: std::collections::HashMap<String, String>| {
+            *captured_clone.lock().unwrap() = params.clone();
+            warp::reply::json(&serde_json::json!({
+                "access_token": "jwt-client-token",
+                "token_type": "Bearer"
+            }))
+        });
+
+    let protected_endpoint = warp::path("protected")
+        .and(warp::header::optional("Authorization"))
+        .map(|auth: Option<String>| match auth {
+            Some(val) if val == "Bearer jwt-client-token" => {
+                warp::reply::json(&serde_json::json!({"data": "ok"})).into_response()
+            }
+            _ => warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({"error": "unauthorized"})),
+                warp::http::StatusCode::UNAUTHORIZED,
+            )
+            .into_response(),
+        });
+
+    let port = start_mock_server(token_endpoint.or(protected_endpoint));
+
+    let yaml_str = format!(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: oauth2-client-secret-jwt
+  version: '0.1.0'
+use:
+  authentications:
+    jwtAuth:
+      oauth2:
+        authority: http://localhost:{}
+        endpoints:
+          token: /oauth2/token
+        grant: client_credentials
+        client:
+          id: test-client
+          assertion: signed-jwt-assertion
+          authentication: client_secret_jwt
+do:
+  - getSecret:
+      call: http
+      with:
+        method: get
+        endpoint:
+          uri: http://localhost:{}/protected
+          authentication:
+            use: jwtAuth
+"#,
+        port, port
+    );
+    let output = run_workflow_yaml(&yaml_str, json!({})).await.unwrap();
+    assert_eq!(output["data"], json!("ok"));
+
+    let params = captured.lock().unwrap();
+    assert_eq!(
+        params.get("client_id").map(|s| s.as_str()),
+        Some("test-client")
+    );
+    assert_eq!(
+        params.get("client_assertion_type").map(|s| s.as_str()),
+        Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+    );
+    assert_eq!(
+        params.get("client_assertion").map(|s| s.as_str()),
+        Some("signed-jwt-assertion")
+    );
+    assert!(
+        !params.contains_key("client_secret"),
+        "client_secret must not be sent for client_secret_jwt"
+    );
+}
+
+#[tokio::test]
+async fn test_runner_call_http_oauth2_private_key_jwt() {
+    // Java OAuthHTTPWorkflowDefinitionTest.testOAuthPrivateKeyJwtClientCredentialsWorkflowExecution
+    use std::sync::Mutex;
+
+    let captured: Arc<Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let captured_clone = captured.clone();
+
+    let token_endpoint = warp::path("oauth2")
+        .and(warp::path("token"))
+        .and(warp::post())
+        .and(warp::body::form::<std::collections::HashMap<String, String>>())
+        .map(move |params: std::collections::HashMap<String, String>| {
+            *captured_clone.lock().unwrap() = params.clone();
+            warp::reply::json(&serde_json::json!({
+                "access_token": "pk-jwt-token",
+                "token_type": "Bearer"
+            }))
+        });
+
+    let protected_endpoint = warp::path("protected")
+        .and(warp::header::optional("Authorization"))
+        .map(|auth: Option<String>| match auth {
+            Some(val) if val == "Bearer pk-jwt-token" => {
+                warp::reply::json(&serde_json::json!({"data": "ok"})).into_response()
+            }
+            _ => warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({"error": "unauthorized"})),
+                warp::http::StatusCode::UNAUTHORIZED,
+            )
+            .into_response(),
+        });
+
+    let port = start_mock_server(token_endpoint.or(protected_endpoint));
+
+    let yaml_str = format!(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: oauth2-private-key-jwt
+  version: '0.1.0'
+use:
+  authentications:
+    pkAuth:
+      oauth2:
+        authority: http://localhost:{}
+        endpoints:
+          token: /oauth2/token
+        grant: client_credentials
+        client:
+          id: test-client
+          assertion: private-key-signed-jwt
+          authentication: private_key_jwt
+do:
+  - getSecret:
+      call: http
+      with:
+        method: get
+        endpoint:
+          uri: http://localhost:{}/protected
+          authentication:
+            use: pkAuth
+"#,
+        port, port
+    );
+    let output = run_workflow_yaml(&yaml_str, json!({})).await.unwrap();
+    assert_eq!(output["data"], json!("ok"));
+
+    let params = captured.lock().unwrap();
+    assert_eq!(
+        params.get("client_assertion").map(|s| s.as_str()),
+        Some("private-key-signed-jwt")
+    );
+    assert!(
+        !params.contains_key("client_secret"),
+        "client_secret must not be sent for private_key_jwt"
+    );
+}
+
+#[tokio::test]
+async fn test_runner_call_http_oauth2_scopes_sent() {
+    // Java OAuthHTTPWorkflowDefinitionTest 'Params' variants: configured
+    // scopes are sent to the token endpoint.
+    use std::sync::Mutex;
+
+    let captured: Arc<Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let captured_clone = captured.clone();
+
+    let token_endpoint = warp::path("oauth2")
+        .and(warp::path("token"))
+        .and(warp::post())
+        .and(warp::body::form::<std::collections::HashMap<String, String>>())
+        .map(move |params: std::collections::HashMap<String, String>| {
+            *captured_clone.lock().unwrap() = params.clone();
+            warp::reply::json(&serde_json::json!({
+                "access_token": "scoped-token",
+                "token_type": "Bearer"
+            }))
+        });
+
+    let protected_endpoint = warp::path("protected")
+        .and(warp::header::optional("Authorization"))
+        .map(|auth: Option<String>| match auth {
+            Some(val) if val == "Bearer scoped-token" => {
+                warp::reply::json(&serde_json::json!({"data": "ok"})).into_response()
+            }
+            _ => warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({"error": "unauthorized"})),
+                warp::http::StatusCode::UNAUTHORIZED,
+            )
+            .into_response(),
+        });
+
+    let port = start_mock_server(token_endpoint.or(protected_endpoint));
+
+    let yaml_str = format!(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: oauth2-scopes
+  version: '0.1.0'
+use:
+  authentications:
+    scopedAuth:
+      oauth2:
+        authority: http://localhost:{}
+        endpoints:
+          token: /oauth2/token
+        grant: client_credentials
+        scopes:
+          - read:pets
+          - write:pets
+        client:
+          id: test-client
+          secret: test-secret
+do:
+  - getSecret:
+      call: http
+      with:
+        method: get
+        endpoint:
+          uri: http://localhost:{}/protected
+          authentication:
+            use: scopedAuth
+"#,
+        port, port
+    );
+    let output = run_workflow_yaml(&yaml_str, json!({})).await.unwrap();
+    assert_eq!(output["data"], json!("ok"));
+
+    let params = captured.lock().unwrap();
+    assert_eq!(
+        params.get("scope").map(|s| s.as_str()),
+        Some("read:pets write:pets")
+    );
+}
+
+// === OIDC password grant (ported from Java SDK's OpenIDCHTTPWorkflowDefinitionTest) ===
+
+#[tokio::test]
+async fn test_runner_call_http_oidc_password_grant() {
+    // Java OpenIDCHTTPWorkflowDefinitionTest.testOpenIDCClientSecretPostPasswordWorkflowExecution:
+    // OIDC password grant posts username/password with client credentials.
+    use std::sync::Mutex;
+
+    let captured: Arc<Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let captured_clone = captured.clone();
+
+    let token_endpoint = warp::path("realms")
+        .and(warp::path("test"))
+        .and(warp::path("token"))
+        .and(warp::post())
+        .and(warp::body::form::<std::collections::HashMap<String, String>>())
+        .map(move |params: std::collections::HashMap<String, String>| {
+            *captured_clone.lock().unwrap() = params.clone();
+            warp::reply::json(&serde_json::json!({
+                "access_token": "oidc-password-token",
+                "token_type": "Bearer"
+            }))
+        });
+
+    let protected_endpoint = warp::path("protected")
+        .and(warp::header::optional("Authorization"))
+        .map(|auth: Option<String>| match auth {
+            Some(val) if val == "Bearer oidc-password-token" => {
+                warp::reply::json(&serde_json::json!({"data": "ok"})).into_response()
+            }
+            _ => warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({"error": "unauthorized"})),
+                warp::http::StatusCode::UNAUTHORIZED,
+            )
+            .into_response(),
+        });
+
+    let port = start_mock_server(token_endpoint.or(protected_endpoint));
+
+    let yaml = format!(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: oidc-password
+  version: '0.1.0'
+do:
+  - getProtected:
+      call: http
+      with:
+        method: get
+        endpoint:
+          uri: http://localhost:{port}/protected
+          authentication:
+            oidc:
+              authority: http://localhost:{port}/realms/test/token
+              grant: password
+              username: ${{ .user }}
+              password: ${{ .pass }}
+              client:
+                id: oidc-client
+                secret: oidc-secret
+"#
+    );
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml).unwrap();
+    let runner = WorkflowRunner::new(workflow).unwrap();
+    let output = runner
+        .run(json!({"user": "john", "pass": "doe-secret"}))
+        .await
+        .unwrap();
+    assert_eq!(output["data"], json!("ok"));
+
+    let params = captured.lock().unwrap();
+    assert_eq!(
+        params.get("grant_type").map(|s| s.as_str()),
+        Some("password")
+    );
+    assert_eq!(params.get("username").map(|s| s.as_str()), Some("john"));
+    assert_eq!(
+        params.get("password").map(|s| s.as_str()),
+        Some("doe-secret")
+    );
+    assert_eq!(
+        params.get("client_id").map(|s| s.as_str()),
+        Some("oidc-client")
+    );
+}

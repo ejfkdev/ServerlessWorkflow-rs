@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use swf_core::models::authentication::ReferenceableAuthenticationPolicy;
 use swf_core::models::timeout::*;
 use swf_core::models::workflow::*;
+use swf_core::validation::{validate_workflow, ValidationResult};
 
 use super::authentication::AuthenticationPolicyDefinitionBuilder;
+use super::schedule::WorkflowScheduleDefinitionBuilder;
 use super::task::TaskDefinitionBuilder;
 use super::timeout::TimeoutDefinitionBuilder;
 
@@ -17,6 +19,13 @@ impl WorkflowBuilder {
         Self {
             workflow: WorkflowDefinition::default(),
         }
+    }
+
+    /// Starts building from an existing workflow definition (the Rust
+    /// equivalent of the TypeScript SDK's `workflowBuilder(model)` input
+    /// form).
+    pub fn from_definition(workflow: WorkflowDefinition) -> Self {
+        Self { workflow }
     }
 
     pub fn use_dsl(&mut self, version: &str) -> &mut Self {
@@ -92,6 +101,17 @@ impl WorkflowBuilder {
         self
     }
 
+    /// Configures the workflow's schedule (every/cron/after/on/read)
+    pub fn use_schedule(
+        &mut self,
+        configure: impl FnOnce(&mut WorkflowScheduleDefinitionBuilder),
+    ) -> &mut Self {
+        let mut schedule_builder = WorkflowScheduleDefinitionBuilder::new();
+        configure(&mut schedule_builder);
+        self.workflow.schedule = Some(schedule_builder.build());
+        self
+    }
+
     pub fn do_(
         &mut self,
         name: &str,
@@ -106,6 +126,21 @@ impl WorkflowBuilder {
 
     pub fn build(&mut self) -> WorkflowDefinition {
         std::mem::take(&mut self.workflow)
+    }
+
+    /// Builds the workflow and validates it against the DSL rules (the Rust
+    /// equivalent of the TypeScript SDK's validated `build()`). Returns the
+    /// validation errors when the workflow is invalid.
+    pub fn try_build(&mut self) -> Result<WorkflowDefinition, ValidationResult> {
+        let workflow = std::mem::take(&mut self.workflow);
+        let result = validate_workflow(&workflow);
+        if result.is_valid() {
+            Ok(workflow)
+        } else {
+            // Restore the workflow so the builder can be amended and retried
+            self.workflow = workflow;
+            Err(result)
+        }
     }
 }
 

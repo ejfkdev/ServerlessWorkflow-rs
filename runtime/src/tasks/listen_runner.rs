@@ -7,8 +7,7 @@ use crate::tasks::task_name_impl;
 use serde_json::Value;
 use std::collections::HashMap;
 use swf_core::models::event::{
-    EventConsumptionStrategyDefinition, EventFilterDefinition,
-    OneOfEventConsumptionStrategyDefinitionOrExpression,
+    EventFilterDefinition, OneOfEventConsumptionStrategyDefinitionOrExpression,
 };
 use swf_core::models::task::ListenTaskDefinition;
 
@@ -36,44 +35,6 @@ enum ListenMode {
 }
 
 impl ListenTaskRunner {
-    /// Checks if a CloudEvent matches an EventFilterDefinition
-    fn event_matches_filter(
-        event: &CloudEvent,
-        filter: &EventFilterDefinition,
-        vars: &std::collections::HashMap<String, Value>,
-    ) -> bool {
-        if let Some(ref with) = filter.with {
-            for (key, expected) in with {
-                let actual = match key.as_str() {
-                    "type" => Some(Value::String(event.event_type.clone())),
-                    "source" => event.source.as_ref().map(|s| Value::String(s.clone())),
-                    "data" => Some(event.data.clone()),
-                    _ => event.attributes.get(key).cloned(),
-                };
-                match (actual, expected) {
-                    (Some(actual_val), expected_val) => {
-                        // For "data" key, support JQ expression filtering
-                        if key == "data" {
-                            if let Some(expr) = expected_val.as_str() {
-                                if expr.starts_with("${") && expr.ends_with('}') {
-                                    if !evaluate_data_filter(expr, &actual_val, vars) {
-                                        return false;
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        if !values_match(&actual_val, expected_val) {
-                            return false;
-                        }
-                    }
-                    (None, _) => return false,
-                }
-            }
-        }
-        true
-    }
-
     /// Returns the read mode for this listen task
     fn read_mode(&self) -> &str {
         self.task
@@ -83,30 +44,14 @@ impl ListenTaskRunner {
             .unwrap_or(swf_core::models::task::constants::EventReadMode::DATA)
     }
 
-    /// Extracts event data according to the read mode
-    fn event_to_output(&self, event: &CloudEvent) -> Value {
-        match self.read_mode() {
-            swf_core::models::task::constants::EventReadMode::ENVELOPE => event.to_json_value(),
-            swf_core::models::task::constants::EventReadMode::RAW => {
-                // Raw: the serialized JSON string of the full event, wrapped as a string value
-                Value::String(event.to_json_value().to_string())
-            }
-            _ => event.data.clone(), // "data" (default)
-        }
-    }
-
-    /// Converts consumed events to a JSON Value for expression evaluation
+    /// Converts consumed events to a JSON Value for expression evaluation.
+    ///
+    /// Per spec 1.0.3, a listen task produces a sequentially ordered array of
+    /// all the events it has consumed — even when a single event was
+    /// consumed. Each event is read according to the task's read mode.
     fn events_to_value(&self, consumed_events: &[CloudEvent]) -> Value {
-        if consumed_events.len() == 1 {
-            self.event_to_output(&consumed_events[0])
-        } else {
-            Value::Array(
-                consumed_events
-                    .iter()
-                    .map(|e| self.event_to_output(e))
-                    .collect(),
-            )
-        }
+        let mode = self.read_mode();
+        Value::Array(consumed_events.iter().map(|e| e.read_as(mode)).collect())
     }
 
     /// Evaluates an `until` condition to decide whether to stop listening
@@ -126,7 +71,7 @@ impl ListenTaskRunner {
             OneOfEventConsumptionStrategyDefinitionOrExpression::Strategy(strategy) => {
                 // Check if the until strategy is satisfied by the consumed events
                 let vars = support.get_vars();
-                Ok(Self::is_strategy_satisfied(
+                Ok(crate::event_matching::is_strategy_satisfied(
                     strategy,
                     consumed_events,
                     &vars,
@@ -135,44 +80,73 @@ impl ListenTaskRunner {
         }
     }
 
-    /// Checks whether a consumption strategy is satisfied by the consumed events
-    fn is_strategy_satisfied(
-        strategy: &EventConsumptionStrategyDefinition,
-        consumed_events: &[CloudEvent],
-        vars: &std::collections::HashMap<String, Value>,
-    ) -> bool {
-        if let Some(ref any_filters) = strategy.any {
-            // "any" means at least one filter must match at least one consumed event
-            let any_matched = any_filters.iter().any(|filter| {
-                consumed_events
-                    .iter()
-                    .any(|e| Self::event_matches_filter(e, filter, vars))
-            });
-            if !any_matched {
-                return false;
+    /// Applies the correlation rules (`correlate.from`/`correlate.expect`) of
+    /// every filter the event matches.
+    ///
+    /// Returns `false` when the event must be ignored:
+    /// - a `from` expression extracts no value from the event, or
+    /// - the extracted value does not match the `expect` value (evaluated
+    ///   against the task input), or
+    /// - the extracted value does not match the expectation learned from the
+    ///   first correlated event when `expect` is not set.
+    fn event_satisfies_correlation(
+        &self,
+        filters: &[EventFilterDefinition],
+        event: &CloudEvent,
+        vars: &HashMap<String, Value>,
+        input: &Value,
+        learned_expectations: &mut HashMap<String, Value>,
+    ) -> WorkflowResult<bool> {
+        let envelope = event.to_json_value();
+        for filter in filters {
+            if !crate::event_matching::event_matches_filter(event, filter, vars) {
+                continue;
             }
-        }
-        if let Some(ref all_filters) = strategy.all {
-            // "all" means every filter must match at least one consumed event
-            for filter in all_filters {
-                let matched = consumed_events
-                    .iter()
-                    .any(|e| Self::event_matches_filter(e, filter, vars));
-                if !matched {
-                    return false;
+            let Some(ref correlate_map) = filter.correlate else {
+                continue;
+            };
+            for (name, def) in correlate_map {
+                // Extract the correlation key value from the event envelope
+                // via the `from` runtime expression.
+                let from_expr = crate::expression::prepare_expression(&def.from);
+                let extracted = match crate::expression::evaluate_jq(&from_expr, &envelope, vars) {
+                    Ok(value) if !value.is_null() => value,
+                    _ => return Ok(false), // event lacks the correlation key: ignore it
+                };
+                if let Some(ref expect) = def.expect {
+                    // `expect` is a constant or a runtime expression evaluated
+                    // against the task input.
+                    let expected = Self::evaluate_correlation_expect(expect, input, vars);
+                    if extracted != expected {
+                        return Ok(false);
+                    }
+                } else {
+                    match learned_expectations.get(name) {
+                        Some(expected) if *expected != extracted => return Ok(false),
+                        Some(_) => {}
+                        None => {
+                            learned_expectations.insert(name.clone(), extracted);
+                        }
+                    }
                 }
             }
         }
-        if let Some(ref one_filter) = strategy.one {
-            // "one" means the single filter must match at least one consumed event
-            let matched = consumed_events
-                .iter()
-                .any(|e| Self::event_matches_filter(e, one_filter, vars));
-            if !matched {
-                return false;
-            }
+        Ok(true)
+    }
+
+    /// Evaluates a `correlate.expect` value: a runtime expression is evaluated
+    /// against the task input; anything that fails to evaluate falls back to a
+    /// literal (JSON-parsed when possible, raw string otherwise).
+    fn evaluate_correlation_expect(
+        expect: &str,
+        input: &Value,
+        vars: &HashMap<String, Value>,
+    ) -> Value {
+        let prepared = crate::expression::prepare_expression(expect);
+        match crate::expression::evaluate_jq(&prepared, input, vars) {
+            Ok(value) if !value.is_null() => value,
+            _ => serde_json::from_str(expect).unwrap_or_else(|_| Value::String(expect.to_string())),
         }
-        true
     }
 
     /// Unified listen loop that handles all consumption strategies
@@ -206,6 +180,7 @@ impl ListenTaskRunner {
                 &mut subscription,
                 &mut consumed_events,
                 &cancel_token,
+                input,
                 support,
             )
             .await;
@@ -238,8 +213,14 @@ impl ListenTaskRunner {
         subscription: &mut crate::events::EventSubscription,
         consumed_events: &mut Vec<CloudEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
+        input: &Value,
         support: &mut TaskSupport<'_>,
     ) -> WorkflowResult<()> {
+        // Correlation expectations learned at runtime for `correlate` entries
+        // without an explicit `expect` (the first extracted value wins).
+        // Like the Java SDK, the learned expectation is keyed by correlation
+        // key name and shared across all filters of the listen task.
+        let mut learned_expectations: HashMap<String, Value> = HashMap::new();
         loop {
             // For "all" mode, check if all filters are already satisfied before waiting
             if matches!(mode, ListenMode::All) && !consumed_events.is_empty() {
@@ -247,7 +228,7 @@ impl ListenTaskRunner {
                 let all_satisfied = filters.iter().all(|filter| {
                     consumed_events
                         .iter()
-                        .any(|e| Self::event_matches_filter(e, filter, &vars))
+                        .any(|e| crate::event_matching::event_matches_filter(e, filter, &vars))
                 });
                 if all_satisfied {
                     if let Some(ref until) = self.task.listen.to.until {
@@ -265,13 +246,24 @@ impl ListenTaskRunner {
                     match event {
                         Some(event) => {
                             // Skip lifecycle events (internal to the runtime)
-                            if is_lifecycle_event(&event) {
+                            if crate::event_matching::is_lifecycle_event(&event) {
                                 continue;
                             }
                             // Check if event matches any of the filters
                             let vars = support.get_vars();
                             let matches = filters.is_empty()
-                                || filters.iter().any(|f| Self::event_matches_filter(&event, f, &vars));
+                                || filters.iter().any(|f| crate::event_matching::event_matches_filter(&event, f, &vars));
+                            if matches && !self.event_satisfies_correlation(
+                                filters,
+                                &event,
+                                &vars,
+                                input,
+                                &mut learned_expectations,
+                            )? {
+                                // The event matches the attribute filters but fails
+                                // the correlation rules: it is ignored.
+                                continue;
+                            }
                             if matches {
                                 consumed_events.push(event);
 
@@ -283,7 +275,7 @@ impl ListenTaskRunner {
                                         // But we also check here for the no-until case to avoid extra iteration
                                         if self.task.listen.to.until.is_none() {
                                             filters.iter().all(|filter| {
-                                                consumed_events.iter().any(|e| Self::event_matches_filter(e, filter, &vars))
+                                                consumed_events.iter().any(|e| crate::event_matching::event_matches_filter(e, filter, &vars))
                                             })
                                         } else {
                                             // With until: check at top of loop
@@ -337,13 +329,7 @@ impl ListenTaskRunner {
 
         // Process foreach iterator if defined
         if let Some(ref foreach) = self.task.foreach {
-            let foreach_input = Value::Array(
-                consumed_events
-                    .iter()
-                    .map(|e| self.event_to_output(e))
-                    .collect(),
-            );
-            self.process_foreach(&foreach_input, foreach, support).await
+            self.process_foreach(&output, foreach, support).await
         } else {
             Ok(output)
         }
@@ -461,43 +447,6 @@ impl TaskRunner for ListenTaskRunner {
     }
 }
 
-/// Checks if a CloudEvent is a lifecycle event (internal to the runtime)
-fn is_lifecycle_event(event: &CloudEvent) -> bool {
-    event.event_type.starts_with("io.serverlessworkflow.")
-}
-
-/// Evaluates a JQ expression as a boolean filter against event data
-fn evaluate_data_filter(
-    expr: &str,
-    data: &Value,
-    vars: &std::collections::HashMap<String, Value>,
-) -> bool {
-    let sanitized = crate::expression::prepare_expression(expr);
-    match crate::expression::evaluate_jq(&sanitized, data, vars) {
-        Ok(result) => result.as_bool().unwrap_or(false),
-        Err(_) => false,
-    }
-}
-
-/// Checks if an actual value matches an expected value (supports string and regex matching)
-fn values_match(actual: &Value, expected: &Value) -> bool {
-    match (actual, expected) {
-        (Value::String(a), Value::String(b)) => {
-            // If expected looks like a regex pattern, try regex matching
-            if b.starts_with('^') || b.ends_with('$') || b.contains(".*") || b.contains(".+") {
-                if let Ok(re) = regex::Regex::new(b) {
-                    return re.is_match(a);
-                }
-            }
-            a == b
-        }
-        (Value::Number(a), Value::Number(b)) => a == b,
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Null, Value::Null) => true,
-        _ => actual == expected,
-    }
-}
-
 /// Collects the declared correlation key names from all filters
 fn collect_correlation_keys(filters: &[EventFilterDefinition]) -> HashMap<String, Value> {
     let mut keys = HashMap::new();
@@ -567,23 +516,16 @@ fn event_matches_filter_with(event: &CloudEvent, filter: &EventFilterDefinition)
     true
 }
 
-/// Evaluates a `from` runtime expression against an event's data.
-/// Supports simple `.{path}` expressions on the event's `data` field.
+/// Evaluates a `from` runtime expression against an event's envelope
+/// (its context attributes and data), matching the Java SDK's
+/// `CorrelationPredicate` which resolves `from` against the CloudEvent model.
 fn evaluate_correlation_from(expr: &str, event: &CloudEvent) -> Option<Value> {
-    let path = expr.trim().trim_start_matches('$').trim_start_matches('.');
-    if path.is_empty() {
-        return Some(event.data.clone());
+    let envelope = event.to_json_value();
+    let prepared = crate::expression::prepare_expression(expr);
+    match crate::expression::evaluate_jq(&prepared, &envelope, &HashMap::new()) {
+        Ok(value) if !value.is_null() => Some(value),
+        _ => None,
     }
-    let mut current: Option<&Value> = Some(&event.data);
-    for seg in path.split('.') {
-        match current {
-            Some(Value::Object(map)) => {
-                current = map.get(seg);
-            }
-            _ => return None,
-        }
-    }
-    current.cloned()
 }
 
 #[cfg(test)]
@@ -591,6 +533,7 @@ mod tests {
     use super::*;
     use crate::context::WorkflowContext;
     use crate::default_support;
+    use crate::event_matching::values_match;
     use crate::events::InMemoryEventBus;
     use serde_json::json;
     use std::collections::HashMap;
@@ -621,7 +564,7 @@ mod tests {
             with: Some(with),
             correlate: None,
         };
-        assert!(ListenTaskRunner::event_matches_filter(
+        assert!(crate::event_matching::event_matches_filter(
             &event,
             &filter,
             &HashMap::new()
@@ -637,7 +580,7 @@ mod tests {
             with: Some(with),
             correlate: None,
         };
-        assert!(!ListenTaskRunner::event_matches_filter(
+        assert!(!crate::event_matching::event_matches_filter(
             &event,
             &filter,
             &HashMap::new()
@@ -653,7 +596,7 @@ mod tests {
             with: Some(with),
             correlate: None,
         };
-        assert!(ListenTaskRunner::event_matches_filter(
+        assert!(crate::event_matching::event_matches_filter(
             &event,
             &filter,
             &HashMap::new()
@@ -670,7 +613,7 @@ mod tests {
             with: Some(with),
             correlate: None,
         };
-        assert!(ListenTaskRunner::event_matches_filter(
+        assert!(crate::event_matching::event_matches_filter(
             &event,
             &filter,
             &HashMap::new()
@@ -706,7 +649,7 @@ mod tests {
             with: Some(with),
             correlate: None,
         };
-        assert!(ListenTaskRunner::event_matches_filter(
+        assert!(crate::event_matching::event_matches_filter(
             &event,
             &filter,
             &HashMap::new()
@@ -714,7 +657,7 @@ mod tests {
 
         // Temperature below threshold should not match
         let event2 = CloudEvent::new("com.hospital.temperature", json!({"temperature": 36.5}));
-        assert!(!ListenTaskRunner::event_matches_filter(
+        assert!(!crate::event_matching::event_matches_filter(
             &event2,
             &filter,
             &HashMap::new()
@@ -737,13 +680,13 @@ mod tests {
         };
         let mut vars = HashMap::new();
         vars.insert("$input".to_string(), json!({"threshold": 38}));
-        assert!(ListenTaskRunner::event_matches_filter(
+        assert!(crate::event_matching::event_matches_filter(
             &event, &filter, &vars
         ));
 
         // Below threshold
         let event2 = CloudEvent::new("com.hospital.temperature", json!({"temperature": 36.5}));
-        assert!(!ListenTaskRunner::event_matches_filter(
+        assert!(!crate::event_matching::event_matches_filter(
             &event2, &filter, &vars
         ));
     }
@@ -759,7 +702,7 @@ mod tests {
             with: Some(with),
             correlate: None,
         };
-        assert!(ListenTaskRunner::event_matches_filter(
+        assert!(crate::event_matching::event_matches_filter(
             &event,
             &filter,
             &HashMap::new()
@@ -831,7 +774,7 @@ mod tests {
         });
 
         let output = runner.run(json!({}), &mut support).await.unwrap();
-        assert_eq!(output["msg"], "hello");
+        assert_eq!(output[0]["msg"], "hello");
     }
 
     #[tokio::test]
@@ -876,7 +819,7 @@ mod tests {
         });
 
         let output = runner.run(json!({}), &mut support).await.unwrap();
-        assert_eq!(output["found"], true);
+        assert_eq!(output[0]["found"], true);
     }
 
     #[tokio::test]
@@ -980,7 +923,7 @@ mod tests {
         });
 
         let output = runner.run(json!({}), &mut support).await.unwrap();
-        assert_eq!(output["matched"], true);
+        assert_eq!(output[0]["matched"], true);
     }
 
     #[tokio::test]
@@ -1025,7 +968,7 @@ mod tests {
 
         let output = runner.run(json!({}), &mut support).await.unwrap();
         // "data" mode: only the data payload
-        assert_eq!(output["msg"], "hello");
+        assert_eq!(output[0]["msg"], "hello");
         assert!(output.get("type").is_none());
     }
 
@@ -1071,9 +1014,9 @@ mod tests {
 
         let output = runner.run(json!({}), &mut support).await.unwrap();
         // "envelope" mode: full CloudEvent envelope
-        assert_eq!(output["type"], "com.example.test");
-        assert_eq!(output["source"], "https://example.com");
-        assert_eq!(output["data"]["msg"], "hello");
+        assert_eq!(output[0]["type"], "com.example.test");
+        assert_eq!(output[0]["source"], "https://example.com");
+        assert_eq!(output[0]["data"]["msg"], "hello");
     }
 
     #[tokio::test]
@@ -1117,8 +1060,8 @@ mod tests {
         });
 
         let output = runner.run(json!({}), &mut support).await.unwrap();
-        // "raw" mode: serialized JSON string
-        let raw_str = output.as_str().expect("expected string output");
+        // "raw" mode: serialized JSON string (listen output is an array of events)
+        let raw_str = output[0].as_str().expect("expected string output");
         let parsed: Value = serde_json::from_str(raw_str).expect("expected valid JSON");
         assert_eq!(parsed["type"], "com.example.test");
         assert_eq!(parsed["data"]["msg"], "hello");
@@ -1232,7 +1175,7 @@ mod tests {
         let mut correlate = HashMap::new();
         correlate.insert(
             "orderId".to_string(),
-            CorrelationKeyDefinition::new(".orderId", None),
+            CorrelationKeyDefinition::new(".data.orderId", None),
         );
         let strategy = EventConsumptionStrategyDefinition {
             any: Some(vec![EventFilterDefinition {
@@ -1435,20 +1378,21 @@ mod tests {
             json!({"orderId": "ORD-42", "nested": {"value": 99}}),
         );
 
+        // `from` expressions are evaluated against the event envelope
         assert_eq!(
-            evaluate_correlation_from(".orderId", &event),
+            evaluate_correlation_from(".data.orderId", &event),
             Some(json!("ORD-42"))
         );
         assert_eq!(
-            evaluate_correlation_from(".nested.value", &event),
+            evaluate_correlation_from(".data.nested.value", &event),
             Some(json!(99))
         );
-        // Empty path returns the whole data
+        // Context attributes are reachable too
         assert_eq!(
-            evaluate_correlation_from("", &event),
-            Some(json!({"orderId": "ORD-42", "nested": {"value": 99}}))
+            evaluate_correlation_from(".type", &event),
+            Some(json!("com.example.test"))
         );
         // Missing path returns None
-        assert_eq!(evaluate_correlation_from(".missing", &event), None);
+        assert_eq!(evaluate_correlation_from(".data.missing", &event), None);
     }
 }

@@ -2,17 +2,11 @@ use super::*;
 
 #[tokio::test]
 async fn test_runner_schedule_after() {
-    let start = std::time::Instant::now();
+    // Per spec 1.0.3, `schedule.after` re-runs the workflow after it
+    // completes (see schedule()); a single run() executes immediately.
     let output = run_workflow_from_yaml(&testdata("schedule_after.yaml"), json!({}))
         .await
         .unwrap();
-    let elapsed = start.elapsed();
-    // Should have waited at least ~10ms due to schedule.after: PT0.01S
-    assert!(
-        elapsed.as_millis() >= 5,
-        "Expected at least 5ms delay, got {}ms",
-        elapsed.as_millis()
-    );
     assert_eq!(output["phase"], json!("completed"));
 }
 
@@ -39,36 +33,6 @@ async fn test_runner_every_start() {
 }
 
 // === Listen: to any (no preceding set) ===
-
-#[tokio::test]
-async fn test_runner_schedule_after_delay() {
-    let yaml_str = r#"
-document:
-  dsl: '1.0.0'
-  namespace: test
-  name: schedule-after-delay
-  version: '0.1.0'
-do:
-  - delayedStart:
-      set:
-        started: true
-schedule:
-  after:
-    milliseconds: 1
-"#;
-    let runner = WorkflowRunner::new(serde_yaml::from_str(&yaml_str).unwrap()).unwrap();
-
-    let start = std::time::Instant::now();
-    let output = runner.run(json!({})).await.unwrap();
-    let elapsed = start.elapsed();
-    // After 1ms should complete quickly
-    assert_eq!(output["started"], json!(true));
-    assert!(
-        elapsed.as_millis() < 500,
-        "Should complete within 500ms, got {}ms",
-        elapsed.as_millis()
-    );
-}
 
 // === Switch then:continue continues to next task ===
 
@@ -280,4 +244,456 @@ do:
     scheduled.cancel();
 }
 
+// === Schedule.on: event-driven scheduling (spec 1.0.3) ===
+
+/// Polls the listener until `expected` WorkflowCompleted events are collected
+/// or the deadline (2s) is reached; returns the completed outputs.
+async fn wait_for_completed(
+    listener: &crate::listener::CollectingListener,
+    expected: usize,
+) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let outputs: Vec<Value> = listener
+            .events()
+            .iter()
+            .filter_map(|e| {
+                if let WorkflowEvent::WorkflowCompleted { output, .. } = e {
+                    Some(output.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if outputs.len() >= expected {
+            return outputs;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {} completed instance(s), got {}",
+            expected,
+            outputs.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_schedule_on_one_event() {
+    // Port of Java ScheduleEventConsumerTest.testOneEvent:
+    // on.one — each consumed event starts its own instance (envelope read mode)
+    use crate::events::{CloudEvent, InMemoryEventBus};
+    use crate::listener::CollectingListener;
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let listener = Arc::new(CollectingListener::new());
+    let yaml_str = std::fs::read_to_string(testdata("listen_start.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+
+    let runner = WorkflowRunner::new(workflow)
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    // Let the event subscription start before publishing
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    bus.publish(CloudEvent::new(
+        "com.example.hospital.events.patients.recover",
+        json!({"name": "Javierito"}),
+    ))
+    .await;
+    bus.publish(CloudEvent::new(
+        "com.example.hospital.events.patients.recover",
+        json!({"name": "Fulanito"}),
+    ))
+    .await;
+
+    let outputs = wait_for_completed(&listener, 2).await;
+    let mut recovered: Vec<String> = outputs
+        .iter()
+        .map(|o| o["recovered"].as_str().unwrap().to_string())
+        .collect();
+    recovered.sort();
+    assert_eq!(recovered, vec!["Fulanito", "Javierito"]);
+
+    scheduled.cancel();
+}
+
+#[tokio::test]
+async fn test_schedule_on_all_events() {
+    // Port of Java ScheduleEventConsumerTest.testAllEvent:
+    // on.all — all filters satisfied produce ONE instance with all consumed events
+    use crate::events::{CloudEvent, InMemoryEventBus};
+    use crate::listener::CollectingListener;
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let listener = Arc::new(CollectingListener::new());
+    let yaml_str = std::fs::read_to_string(testdata("listen_start_all.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+
+    let runner = WorkflowRunner::new(workflow)
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    bus.publish(CloudEvent::new(
+        "com.example.hospital.events.patients.recover",
+        json!({"name": "Javierito"}),
+    ))
+    .await;
+    bus.publish(CloudEvent::new(
+        "com.example.hospital.events.patients.recover",
+        json!({"name": "Fulanito"}),
+    ))
+    .await;
+
+    let outputs = wait_for_completed(&listener, 1).await;
+
+    // Give it a moment to make sure no second instance is started
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let completed_count = listener
+        .events()
+        .iter()
+        .filter(|e| matches!(e, WorkflowEvent::WorkflowCompleted { .. }))
+        .count();
+    assert_eq!(
+        completed_count, 1,
+        "on.all should trigger exactly one instance"
+    );
+
+    let mut names: Vec<String> = outputs[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["Fulanito", "Javierito"]);
+
+    scheduled.cancel();
+}
+
+#[tokio::test]
+async fn test_schedule_on_together() {
+    // Port of Java ScheduleEventConsumerTest.testTogether:
+    // one and all strategies registered simultaneously on the same event bus
+    use crate::events::{CloudEvent, InMemoryEventBus};
+    use crate::listener::CollectingListener;
+
+    let bus = Arc::new(InMemoryEventBus::new());
+
+    let one_listener = Arc::new(CollectingListener::new());
+    let one_yaml = std::fs::read_to_string(testdata("listen_start.yaml")).unwrap();
+    let one_runner = WorkflowRunner::new(serde_yaml::from_str(&one_yaml).unwrap())
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(one_listener.clone());
+    let one_scheduled = one_runner.schedule(json!({}));
+
+    let all_listener = Arc::new(CollectingListener::new());
+    let all_yaml = std::fs::read_to_string(testdata("listen_start_all.yaml")).unwrap();
+    let all_runner = WorkflowRunner::new(serde_yaml::from_str(&all_yaml).unwrap())
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(all_listener.clone());
+    let all_scheduled = all_runner.schedule(json!({}));
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    bus.publish(CloudEvent::new(
+        "com.example.hospital.events.patients.recover",
+        json!({"name": "Javierito"}),
+    ))
+    .await;
+    bus.publish(CloudEvent::new(
+        "com.example.hospital.events.patients.recover",
+        json!({"name": "Fulanito"}),
+    ))
+    .await;
+
+    let one_outputs = wait_for_completed(&one_listener, 2).await;
+    let all_outputs = wait_for_completed(&all_listener, 1).await;
+
+    let mut recovered: Vec<String> = one_outputs
+        .iter()
+        .map(|o| o["recovered"].as_str().unwrap().to_string())
+        .collect();
+    recovered.sort();
+    assert_eq!(recovered, vec!["Fulanito", "Javierito"]);
+    assert_eq!(all_outputs.len(), 1);
+
+    one_scheduled.cancel();
+    all_scheduled.cancel();
+}
+
+#[tokio::test]
+async fn test_schedule_on_read_default_data() {
+    // Spec 1.0.3: read defaults to 'data' — the instance input holds the event data
+    use crate::events::{CloudEvent, InMemoryEventBus};
+    use crate::listener::CollectingListener;
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let listener = Arc::new(CollectingListener::new());
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: schedule-read-data
+  version: '0.1.0'
+schedule:
+  on:
+    one:
+      with:
+        type: com.example.order.created
+do:
+  - getName:
+      set:
+        name: ${ $workflow.input[0].customer }
+"#;
+    let runner = WorkflowRunner::new(serde_yaml::from_str(yaml_str).unwrap())
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    bus.publish(CloudEvent::new(
+        "com.example.order.created",
+        json!({"customer": "Alice"}),
+    ))
+    .await;
+
+    let outputs = wait_for_completed(&listener, 1).await;
+    assert_eq!(outputs[0]["name"], json!("Alice"));
+
+    scheduled.cancel();
+}
+
+#[tokio::test]
+async fn test_schedule_on_read_envelope() {
+    // read: envelope — the instance input holds the full event envelope
+    use crate::events::{CloudEvent, InMemoryEventBus};
+    use crate::listener::CollectingListener;
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let listener = Arc::new(CollectingListener::new());
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: schedule-read-envelope
+  version: '0.1.0'
+schedule:
+  on:
+    one:
+      with:
+        type: com.example.order.created
+  read: envelope
+do:
+  - getInfo:
+      set:
+        type: ${ $workflow.input[0].type }
+        customer: ${ $workflow.input[0].data.customer }
+"#;
+    let runner = WorkflowRunner::new(serde_yaml::from_str(yaml_str).unwrap())
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    bus.publish(CloudEvent::new(
+        "com.example.order.created",
+        json!({"customer": "Bob"}),
+    ))
+    .await;
+
+    let outputs = wait_for_completed(&listener, 1).await;
+    assert_eq!(outputs[0]["type"], json!("com.example.order.created"));
+    assert_eq!(outputs[0]["customer"], json!("Bob"));
+
+    scheduled.cancel();
+}
+
+#[tokio::test]
+async fn test_schedule_on_read_raw() {
+    // read: raw — the instance input holds the raw serialized event as a string
+    use crate::events::{CloudEvent, InMemoryEventBus};
+    use crate::listener::CollectingListener;
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let listener = Arc::new(CollectingListener::new());
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: schedule-read-raw
+  version: '0.1.0'
+schedule:
+  on:
+    one:
+      with:
+        type: com.example.order.created
+  read: raw
+do:
+  - getRaw:
+      set:
+        raw: ${ $workflow.input[0] }
+"#;
+    let runner = WorkflowRunner::new(serde_yaml::from_str(yaml_str).unwrap())
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    bus.publish(CloudEvent::new(
+        "com.example.order.created",
+        json!({"customer": "Carol"}),
+    ))
+    .await;
+
+    let outputs = wait_for_completed(&listener, 1).await;
+    let raw = outputs[0]["raw"].as_str().expect("raw should be a string");
+    assert!(raw.contains("com.example.order.created"));
+    assert!(raw.contains("Carol"));
+
+    scheduled.cancel();
+}
+
+#[tokio::test]
+async fn test_schedule_on_cancel_stops_triggering() {
+    // Cancelling the scheduled workflow stops event-driven instances
+    use crate::events::{CloudEvent, InMemoryEventBus};
+    use crate::listener::CollectingListener;
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let listener = Arc::new(CollectingListener::new());
+    let yaml_str = std::fs::read_to_string(testdata("listen_start.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+
+    let runner = WorkflowRunner::new(workflow)
+        .unwrap()
+        .with_event_bus(bus.clone())
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    scheduled.cancel();
+    scheduled.join().await;
+
+    // Events published after cancellation must not trigger instances
+    bus.publish(CloudEvent::new(
+        "com.example.hospital.events.patients.recover",
+        json!({"name": "Nobody"}),
+    ))
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let completed = listener
+        .events()
+        .iter()
+        .filter(|e| matches!(e, WorkflowEvent::WorkflowCompleted { .. }))
+        .count();
+    assert_eq!(completed, 0, "no instance should run after cancel");
+}
+
 // === Bearer Auth Integration ===
+
+// === Scheduler: after/every recurring instances (ported from Java SDK's SchedulerTest) ===
+
+#[tokio::test]
+async fn test_schedule_after_reschedules_after_completion() {
+    // Java SchedulerTest.testAfter: after the instance completes, the
+    // `after` delay schedules a new instance.
+    use crate::listener::CollectingListener;
+
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: after-start
+  version: '0.1.0'
+schedule:
+  after:
+    milliseconds: 10
+do:
+  - setPhase:
+      set:
+        phase: completed
+"#;
+    let listener = Arc::new(CollectingListener::new());
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml_str).unwrap();
+    let runner = WorkflowRunner::new(workflow)
+        .unwrap()
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    // Wait for at least two completed instances (initial + rescheduled)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let completed = listener
+            .events()
+            .iter()
+            .filter(|e| matches!(e, WorkflowEvent::WorkflowCompleted { .. }))
+            .count();
+        if completed >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected at least 2 scheduled instances, got {}",
+            completed
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    scheduled.cancel();
+}
+
+#[tokio::test]
+async fn test_schedule_every_multiple_instances() {
+    // Java SchedulerTest.testEvery: the `every` interval spawns multiple
+    // instances (>= 5 in the Java test).
+    use crate::listener::CollectingListener;
+
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: every-start
+  version: '0.1.0'
+schedule:
+  every:
+    milliseconds: 10
+do:
+  - setPhase:
+      set:
+        phase: started
+"#;
+    let listener = Arc::new(CollectingListener::new());
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml_str).unwrap();
+    let runner = WorkflowRunner::new(workflow)
+        .unwrap()
+        .with_listener(listener.clone());
+    let scheduled = runner.schedule(json!({}));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let completed = listener
+            .events()
+            .iter()
+            .filter(|e| matches!(e, WorkflowEvent::WorkflowCompleted { .. }))
+            .count();
+        if completed >= 5 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected at least 5 scheduled instances, got {}",
+            completed
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    scheduled.cancel();
+}

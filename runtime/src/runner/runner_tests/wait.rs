@@ -238,3 +238,175 @@ do:
     assert_eq!(output["previousPhase"], json!("started"));
     assert_eq!(output["waitExpression"], json!("PT0.01S"));
 }
+
+// === Wait duration expressions (ported from Java SDK's WaitExecutorTest) ===
+
+#[tokio::test]
+async fn test_wait_expression_from_input() {
+    // Java WaitExecutorTest.testWaitWithDurationExpressionFromInput
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: wait-expression-input
+  version: '0.1.0'
+do:
+  - waitExpression:
+      wait: ${.timeout}
+"#;
+    let start = std::time::Instant::now();
+    let output = run_workflow_yaml(&yaml_str, json!({"timeout": "PT0.1S"}))
+        .await
+        .unwrap();
+    assert!(output.is_object());
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(100),
+        "expected to wait at least 100ms, took {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn test_wait_expression_from_context() {
+    // Java WaitExecutorTest.testWaitWithDurationExpressionFromContext
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: wait-expression-context
+  version: '0.1.0'
+do:
+  - setDuration:
+      set:
+        waitTime: PT0.1S
+  - waitExpression:
+      wait: ${.waitTime}
+"#;
+    let start = std::time::Instant::now();
+    let output = run_workflow_yaml(&yaml_str, json!({})).await.unwrap();
+    assert!(output.is_object());
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(100),
+        "expected to wait at least 100ms, took {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn test_wait_expression_invalid_value() {
+    // Java WaitExecutorTest.testWaitWithDurationExpressionInvalidValue
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: wait-expression-input
+  version: '0.1.0'
+do:
+  - waitExpression:
+      wait: ${.timeout}
+"#;
+    let result = run_workflow_yaml(&yaml_str, json!({"timeout": "not-a-duration"})).await;
+    assert!(result.is_err(), "invalid duration must fail");
+}
+
+#[tokio::test]
+async fn test_wait_expression_missing_value() {
+    // Java WaitExecutorTest.testWaitWithDurationExpressionMissingValue
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: wait-expression-input
+  version: '0.1.0'
+do:
+  - waitExpression:
+      wait: ${.timeout}
+"#;
+    let result = run_workflow_yaml(&yaml_str, json!({})).await;
+    assert!(result.is_err(), "missing duration value must fail");
+}
+
+#[tokio::test]
+async fn test_wait_sets_task_status_waiting_then_completed() {
+    // Java WaitExecutorTest.testWaitSetsWorkflowStatusToWaiting: while the
+    // wait task runs, it has started but not completed; after completion the
+    // workflow finishes.
+    use crate::listener::CollectingListener;
+
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: wait-status-waiting
+  version: '0.1.0'
+do:
+  - waitABit:
+      wait:
+        milliseconds: 100
+"#;
+    let listener = Arc::new(CollectingListener::new());
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml_str).unwrap();
+    let runner = WorkflowRunner::new(workflow)
+        .unwrap()
+        .with_listener(listener.clone());
+    let handle = tokio::spawn(async move { runner.run(json!({})).await });
+
+    // Poll until the wait task has started
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let started = listener.events().iter().any(|e| {
+            matches!(e, WorkflowEvent::TaskStarted { task_name, .. } if task_name == "waitABit")
+        });
+        if started {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wait task never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // While waiting, the task must not have completed yet
+    let completed = listener.events().iter().any(
+        |e| matches!(e, WorkflowEvent::TaskCompleted { task_name, .. } if task_name == "waitABit"),
+    );
+    assert!(!completed, "wait task completed too early");
+
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_wait_with_suspend_and_resume() {
+    // Java WaitExecutorTest.testWaitWithSuspendAndResume: suspend the
+    // instance while waiting, then resume; the workflow completes.
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: wait-suspend-resume
+  version: '0.1.0'
+do:
+  - waitABit:
+      wait:
+        milliseconds: 50
+  - afterWait:
+      set:
+        name: Javierito
+"#;
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml_str).unwrap();
+    let runner = WorkflowRunner::new(workflow).unwrap();
+    let handle = runner.handle();
+    let run_task = tokio::spawn(async move { runner.run(json!({})).await });
+
+    // Suspend while the wait task is running
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert!(handle.suspend());
+    assert!(handle.is_suspended());
+
+    // Resume before the wait elapses enough for completion
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(handle.resume());
+
+    let output = run_task.await.unwrap().unwrap();
+    assert_eq!(output["name"], json!("Javierito"));
+}

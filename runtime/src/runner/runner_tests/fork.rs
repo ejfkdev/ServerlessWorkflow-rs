@@ -654,3 +654,72 @@ do:
 // =========================================================================
 
 // === E2E-1: Shell + Set — command result processing ===
+
+// --- Java SDK: ForkWaitTest.testForkWaitWithSuspend ---
+#[tokio::test]
+async fn test_e2e_fork_wait_with_suspend_resume() {
+    use crate::listener::CollectingListener;
+
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: fork-wait-suspend
+  version: '0.1.0'
+do:
+  - incrParallel:
+      fork:
+        compete: false
+        branches:
+          - helloBranch:
+              do:
+                - waitABit:
+                    wait:
+                      milliseconds: 50
+                - set:
+                    set:
+                      value: 1
+          - byeBranch:
+              do:
+                - waitABit:
+                    wait:
+                      milliseconds: 50
+                - set:
+                    set:
+                      value: 2
+  - afterFork:
+      set:
+        done: true
+"#;
+    let listener = Arc::new(CollectingListener::new());
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml_str).unwrap();
+    let runner = WorkflowRunner::new(workflow)
+        .unwrap()
+        .with_listener(listener.clone());
+    let handle = runner.handle();
+    let run_task = tokio::spawn(async move { runner.run(json!({})).await });
+
+    // Suspend while the fork branches are waiting
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert!(handle.suspend());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(handle.resume());
+
+    let output = run_task.await.unwrap().unwrap();
+    assert_eq!(output["done"], json!(true));
+
+    // The fork task completed with both branch results despite the
+    // suspend/resume cycle (Java ForkWaitTest asserts the same outputs).
+    let fork_output = listener
+        .events()
+        .iter()
+        .find_map(|e| match e {
+            WorkflowEvent::TaskCompleted {
+                task_name, output, ..
+            } if task_name == "incrParallel" => Some(output.clone()),
+            _ => None,
+        })
+        .expect("fork task completed event");
+    assert_eq!(fork_output["helloBranch"]["value"], json!(1));
+    assert_eq!(fork_output["byeBranch"]["value"], json!(2));
+}

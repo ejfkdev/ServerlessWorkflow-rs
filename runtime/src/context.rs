@@ -9,8 +9,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use swf_core::models::task::TaskDefinition;
-use swf_core::models::workflow::WorkflowDefinition;
+use swf_core::models::workflow::{WorkflowDefinition, WorkflowDefinitionMetadata};
 use tokio::sync::Notify;
+
+/// Resolves the default source of emitted events from the workflow's
+/// document metadata (the Rust analog of the Java SDK's
+/// `EmitSourceResolver` functional interface).
+pub type EmitSourceResolver = Arc<dyn Fn(&WorkflowDefinitionMetadata) -> String + Send + Sync>;
 
 /// Generates a setter, deref-getter, and clone-getter for an `Option<Arc<T>>` field.
 macro_rules! arc_accessors {
@@ -161,6 +166,13 @@ pub struct WorkflowContext {
     workflow_call_stack: Vec<String>,
     /// Optional custom metadata exposed via $runtime.metadata in expressions
     runtime_metadata: HashMap<String, Value>,
+    /// Application identifier used in the computed default emit source
+    application_id: Option<String>,
+    /// Literal default source for emitted events (overrides the computed default)
+    default_event_source: Option<String>,
+    /// Functional default emit source resolver (overrides both the literal
+    /// default and the computed default)
+    emit_source_resolver: Option<EmitSourceResolver>,
 }
 
 impl Clone for WorkflowContext {
@@ -191,6 +203,9 @@ impl Clone for WorkflowContext {
             workflow_resolver: self.workflow_resolver.clone(),
             workflow_call_stack: self.workflow_call_stack.clone(),
             runtime_metadata: self.runtime_metadata.clone(),
+            application_id: self.application_id.clone(),
+            default_event_source: self.default_event_source.clone(),
+            emit_source_resolver: self.emit_source_resolver.clone(),
         }
     }
 }
@@ -232,7 +247,7 @@ impl WorkflowContext {
         })?;
 
         let workflow_descriptor = Arc::new(serde_json::json!({
-            "id": uuid::Uuid::new_v4().to_string(),
+            "id": crate::utils::new_ulid(),
             "definition": workflow_json,
         }));
 
@@ -262,6 +277,9 @@ impl WorkflowContext {
             workflow_resolver: None,
             workflow_call_stack: Vec::new(),
             runtime_metadata: HashMap::new(),
+            application_id: None,
+            default_event_source: None,
+            emit_source_resolver: None,
         };
         ctx.set_status(StatusPhase::Pending);
         Ok(ctx)
@@ -580,6 +598,36 @@ impl WorkflowContext {
         self.workflow_resolver.as_deref()
     }
 
+    /// Sets the application identifier used in the computed default emit source
+    pub fn set_application_id(&mut self, id: String) {
+        self.application_id = Some(id);
+    }
+
+    /// Gets the application identifier, if set
+    pub fn application_id(&self) -> Option<&str> {
+        self.application_id.as_deref()
+    }
+
+    /// Sets the literal default source for emitted events
+    pub fn set_default_event_source(&mut self, source: String) {
+        self.default_event_source = Some(source);
+    }
+
+    /// Gets the literal default event source, if set
+    pub fn default_event_source(&self) -> Option<&str> {
+        self.default_event_source.as_deref()
+    }
+
+    /// Sets the functional default emit source resolver
+    pub fn set_emit_source_resolver(&mut self, resolver: EmitSourceResolver) {
+        self.emit_source_resolver = Some(resolver);
+    }
+
+    /// Gets the emit source resolver, if set
+    pub fn emit_source_resolver(&self) -> Option<&EmitSourceResolver> {
+        self.emit_source_resolver.as_ref()
+    }
+
     /// Clones the workflow resolver Arc (for propagating to child runners)
     pub fn clone_workflow_resolver(&self) -> Option<Arc<dyn crate::resolver::WorkflowResolver>> {
         self.workflow_resolver.clone()
@@ -627,6 +675,12 @@ impl WorkflowContext {
     /// Gets a clone of the cancellation token (for use in tokio::select!)
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation_token.clone()
+    }
+
+    /// Shares the runner's cancellation token with this context so external
+    /// cancellation (e.g. `WorkflowHandle::cancel()`) aborts wait points.
+    pub(crate) fn set_cancellation_token(&mut self, token: CancellationToken) {
+        self.cancellation_token = token;
     }
 
     /// Cancels the workflow (triggers cancellation for all wait points)

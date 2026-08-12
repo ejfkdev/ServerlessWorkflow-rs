@@ -13,6 +13,10 @@ pub fn validate_workflow(workflow: &WorkflowDefinition) -> ValidationResult {
     // Validate document
     validate_document(&workflow.document, &mut result);
 
+    // Validate the DSL version is within the supported range
+    // (port of the TS SDK Workflow preValidation hook)
+    super::dsl_version::validate_dsl_version_range(&workflow.document.dsl, &mut result);
+
     // Validate input if present
     if let Some(ref input) = workflow.input {
         validate_input(input, "input", &mut result);
@@ -30,6 +34,10 @@ pub fn validate_workflow(workflow: &WorkflowDefinition) -> ValidationResult {
 
     // Validate tasks
     super::task::validate_task_map(&workflow.do_, "do", &mut result);
+
+    // Validate task list name uniqueness across all task lists
+    // (port of the TS SDK TaskList postValidation hook)
+    super::task_list::validate_task_list(&workflow.do_, "/do", &mut result);
 
     result
 }

@@ -23,22 +23,36 @@ impl TaskRunner for EmitTaskRunner {
 
         support.eval_traverse(&mut event_data, &input)?;
 
+        // In the DSL, event properties are declared inside the `with` map
+        // (`emit.event.with.{type,source,data,...}`). Merge them over the
+        // top-level properties so both declaration forms are honored.
+        if let Some(with_map) = event_data.get("with").and_then(|v| v.as_object()).cloned() {
+            if let Some(obj) = event_data.as_object_mut() {
+                for (key, value) in with_map {
+                    if key != "with" {
+                        obj.insert(key, value);
+                    }
+                }
+            }
+        }
+
         // The emit task returns the input unchanged (events are side effects).
         // The evaluated event data is available in the task's raw output for downstream use.
         support.set_task_raw_output(&event_data);
 
         // Publish to EventBus if configured
         if let Some(event_bus) = support.clone_event_bus() {
-            let event_type = event_data
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let source = event_data
-                .get("source")
-                .and_then(|v| v.as_str())
-                .unwrap_or("/serverless-workflow")
-                .to_string();
+            // Spec: the event type is required for emitting events
+            let event_type = match event_data.get("type").and_then(|v| v.as_str()) {
+                Some(t) if !t.is_empty() => t.to_string(),
+                _ => {
+                    return Err(crate::error::WorkflowError::runtime_simple(
+                        "Type is required for emitting events".to_string(),
+                        &self.name,
+                    ))
+                }
+            };
+            let source = resolve_emit_source(&event_data, support);
             let data = event_data.get("data").cloned().unwrap_or(Value::Null);
 
             let mut cloud_event = CloudEvent::new(&event_type, data);
@@ -90,6 +104,34 @@ impl TaskRunner for EmitTaskRunner {
     }
 
     task_name_impl!();
+}
+
+/// Resolves the source of an emitted event (ported from the Java SDK's
+/// `EmitSourceResolver` default chain):
+///
+/// 1. an explicit `source` in the event definition takes precedence;
+/// 2. otherwise a configured functional resolver (app-level default);
+/// 3. otherwise a configured literal default source;
+/// 4. otherwise the computed default `/{appId}/{namespace}/{name}/{version}`
+///    (the application id segment is omitted when none is configured).
+fn resolve_emit_source(event_data: &Value, support: &TaskSupport<'_>) -> String {
+    if let Some(source) = event_data.get("source").and_then(|v| v.as_str()) {
+        if !source.is_empty() {
+            return source.to_string();
+        }
+    }
+    let context = &support.context;
+    if let Some(resolver) = context.emit_source_resolver() {
+        return resolver(&support.workflow.document);
+    }
+    if let Some(source) = context.default_event_source() {
+        return source.to_string();
+    }
+    let doc = &support.workflow.document;
+    match context.application_id() {
+        Some(app_id) => format!("/{}/{}/{}/{}", app_id, doc.namespace, doc.name, doc.version),
+        None => format!("/{}/{}/{}", doc.namespace, doc.name, doc.version),
+    }
 }
 
 #[cfg(test)]

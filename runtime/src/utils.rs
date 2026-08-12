@@ -169,6 +169,30 @@ pub fn parse_iso8601_duration(s: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(total_ms))
 }
 
+/// Generates a ULID (Universally Unique Lexic-sortable Identifier) string:
+/// 26 Crockford base32 characters — 48-bit millisecond timestamp followed by
+/// 80 random bits. Matches the Java SDK's `MonotonicUlidWorkflowInstanceIdFactory`
+/// identifier format.
+pub fn new_ulid() -> String {
+    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+    // 80 random bits sourced from a UUIDv4
+    let random_bytes = uuid::Uuid::new_v4().into_bytes();
+
+    let mut value: u128 = (now_ms as u128 & 0xFFFF_FFFF_FFFF) << 80;
+    for byte in random_bytes.iter().take(10) {
+        value = (value << 8) | (*byte as u128);
+    }
+
+    let mut chars = [b'0'; 26];
+    for ch in chars.iter_mut().rev() {
+        *ch = CROCKFORD[(value & 0x1f) as usize];
+        value >>= 5;
+    }
+    String::from_utf8(chars.to_vec()).expect("crockford alphabet is valid UTF-8")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

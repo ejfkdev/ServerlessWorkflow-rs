@@ -1672,3 +1672,175 @@ do:
 }
 
 // === E2E: Shell + Set — command result processing ===
+
+// === Retry attempt/overall duration (ported from Java SDK's RetryTimeoutTest) ===
+
+/// Builds a workflow that calls `http://localhost:{port}` inside a try/catch
+/// with the given retry policy YAML fragment and catch error filter.
+fn retry_duration_workflow(
+    name: &str,
+    port: u16,
+    catch_type: &str,
+    catch_status: u32,
+    retry_yaml: &str,
+) -> WorkflowDefinition {
+    let yaml = format!(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: {}
+  version: '0.1.0'
+do:
+  - tryGetPet:
+      try:
+        - getPet:
+            call: http
+            with:
+              method: get
+              endpoint: http://localhost:{}
+      catch:
+        errors:
+          with:
+            type: {}
+            status: {}
+{}
+"#,
+        name, port, catch_type, catch_status, retry_yaml
+    );
+    serde_yaml::from_str(&yaml).unwrap()
+}
+
+#[tokio::test]
+async fn test_retry_attempt_duration_timeout_propagates_when_unmatched() {
+    // Java RetryTimeoutTest.testAttemptDuration: the attempt exceeds
+    // limit.attempt.duration and the resulting timeout error does not match
+    // the catch filter (communication/404), so it propagates.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = counter.clone();
+    let slow = warp::any().and_then(move || {
+        let counter = counter_clone.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Respond slower than the attempt duration limit
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Ok::<_, warp::Rejection>(warp::reply::json(&json!({"ok": true})))
+        }
+    });
+    let port = start_mock_server(slow);
+
+    let workflow = retry_duration_workflow(
+        "try-catch-retry-attempt-duration",
+        port,
+        "https://serverlessworkflow.io/spec/1.0.0/errors/communication",
+        404,
+        r#"        retry:
+          delay:
+            milliseconds: 10
+          backoff:
+            constant: {}
+          limit:
+            attempt:
+              count: 5
+              duration:
+                milliseconds: 50"#,
+    );
+    let runner = WorkflowRunner::new(workflow).unwrap();
+    let error = runner.run(json!({})).await.unwrap_err();
+    // Timeout errors (408) do not match the communication/404 catch filter
+    assert_eq!(error.status(), Some(&json!(408)));
+}
+
+#[tokio::test]
+async fn test_retry_attempt_duration_retry_succeeds() {
+    // Java RetryTimeoutTest.testAttemptDurationRetry: the first attempt times
+    // out (matching the timeout/408 catch filter), the retry succeeds.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = counter.clone();
+    let flaky = warp::any().and_then(move || {
+        let counter = counter_clone.clone();
+        async move {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First attempt: slower than the attempt duration limit
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Ok::<_, warp::Rejection>(warp::reply::json(&json!({"pet": "Rex"})))
+        }
+    });
+    let port = start_mock_server(flaky);
+
+    let workflow = retry_duration_workflow(
+        "try-catch-retry-attempt-duration-retry",
+        port,
+        "https://serverlessworkflow.io/spec/1.0.0/errors/timeout",
+        408,
+        r#"        retry:
+          delay:
+            milliseconds: 10
+          backoff:
+            constant: {}
+          limit:
+            attempt:
+              count: 5
+              duration:
+                milliseconds: 50"#,
+    );
+    let runner = WorkflowRunner::new(workflow).unwrap();
+    let output = runner.run(json!({})).await.unwrap();
+    assert_eq!(output["pet"], json!("Rex"));
+    // Two requests reached the server: the timed-out one and the retry
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_retry_overall_duration_exhausted() {
+    // Java RetryTimeoutTest.testAttemptDurationOverall: attempts keep timing
+    // out until the overall retry window (limit.duration) elapses.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = counter.clone();
+    let slow = warp::any().and_then(move || {
+        let counter = counter_clone.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Ok::<_, warp::Rejection>(warp::reply::json(&json!({"ok": true})))
+        }
+    });
+    let port = start_mock_server(slow);
+
+    let workflow = retry_duration_workflow(
+        "try-catch-retry-attempt-duration-overall",
+        port,
+        "https://serverlessworkflow.io/spec/1.0.0/errors/timeout",
+        408,
+        r#"        retry:
+          delay:
+            milliseconds: 10
+          backoff:
+            constant: {}
+          limit:
+            duration:
+              milliseconds: 150
+            attempt:
+              count: 10
+              duration:
+                milliseconds: 50"#,
+    );
+    let start = std::time::Instant::now();
+    let runner = WorkflowRunner::new(workflow).unwrap();
+    let error = runner.run(json!({})).await.unwrap_err();
+    // The retry window stops further attempts well before count=10
+    assert_eq!(error.status(), Some(&json!(408)));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "overall duration should stop retries early, took {:?}",
+        start.elapsed()
+    );
+}

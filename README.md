@@ -3,7 +3,7 @@
 [![CI](https://github.com/ejfkdev/ServerlessWorkflow-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/ejfkdev/ServerlessWorkflow-rs/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Rust SDK for the [Serverless Workflow](https://serverlessworkflow.io/) DSL specification v1.0.0.
+Rust SDK for the [Serverless Workflow](https://serverlessworkflow.io/) DSL specification v1.0.3.
 
 ## Overview
 
@@ -13,10 +13,10 @@ This project provides a complete Rust implementation of the Serverless Workflow 
 
 | Crate | Version | Description |
 |-------|---------|-------------|
-| [`swf_core`](./core) | `1.0.0-alpha7` | Data models, serialization (JSON/YAML), and validation |
-| [`swf_builders`](./builders) | `1.0.0-alpha7` | Fluent builder API for constructing workflow definitions |
-| [`swf_runtime`](./runtime) | `1.0.0-alpha7` | Workflow execution engine with HTTP/shell/auth support |
-| [`swf_cli`](./cli) | `1.0.0-alpha7` | CLI tool (`swf`) for executing workflow YAML files |
+| [`swf_core`](./core) | `1.0.0-alpha14` | Data models, serialization (JSON/YAML), validation, graph & Mermaid |
+| [`swf_builders`](./builders) | `1.0.0-alpha14` | Fluent builder API for constructing workflow definitions |
+| [`swf_runtime`](./runtime) | `1.0.0-alpha14` | Workflow execution engine with HTTP/shell/auth/event support |
+| [`swf_cli`](./cli) | `1.0.0-alpha14` | CLI tool (`swf`) for executing workflow YAML files |
 
 ## Quick Start
 
@@ -24,8 +24,8 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-swf_core = "1.0.0-alpha7"
-swf_runtime = "1.0.0-alpha7"
+swf_core = "1.0.0-alpha14"
+swf_runtime = "1.0.0-alpha14"
 ```
 
 ### Parse and run a workflow from YAML
@@ -50,7 +50,7 @@ use serde_json::json;
 use std::collections::HashMap;
 
 let workflow = WorkflowBuilder::new()
-    .use_dsl("1.0.0")
+    .use_dsl("1.0.3")
     .with_namespace("default")
     .with_name("hello-workflow")
     .with_version("1.0.0")
@@ -215,6 +215,37 @@ JQ-based expression evaluation with built-in variables:
 - `$task` — current task name
 - `$runtime` — runtime info (`$runtime.version`)
 
+### Workflow Graph & Mermaid (ported from the TypeScript SDK)
+
+Turn any workflow definition into a directed graph or a Mermaid flowchart:
+
+```rust,no_run
+use swf_core::graph::{build_flat_graph, convert_to_mermaid_code};
+
+let graph = build_flat_graph(&workflow, true, None)?;   // flattened, ports removed
+let mermaid = convert_to_mermaid_code(&workflow);       // Mermaid flowchart source
+```
+
+- Hierarchical graph with port (entry/exit) nodes for composite tasks (`do`, `for`, `fork`, `try/catch`)
+- Stable, index-free node ids plus indexed RFC 6901 task references
+- `flatten_graph` / `flatten_edges` / `flatten_nodes` / `remap_edges` helpers
+- Lookups: `get_node_by_task_reference`, `get_node_at_pointer`
+- Custom node ids via `GraphBuildOptions::task_id`
+
+### Event-Driven Scheduling & Correlation (spec 1.0.3)
+
+- `schedule.on` starts workflow instances from consumed events (`one` / `any` / `all`
+  consumption strategies); `schedule.read` (data/envelope/raw) controls how consumed
+  events become the instance input
+- `schedule.every` / `schedule.cron` recurring execution, `schedule.after` re-runs the
+  workflow after completion
+- `listen` task correlation: `correlate.from` / `expect` matching with learned
+  expectations across events
+- Lifecycle events (`workflow.started/completed/faulted/suspended/resumed/cancelled`,
+  task events, correlation events) delivered to listeners and published to the event
+  bus as CloudEvents; `WorkflowHandle::suspend/resume/cancel` for external control
+- ULID workflow instance ids (26-character Crockford base32, Java SDK parity)
+
 ### Authentication
 
 | Scheme | Description |
@@ -222,15 +253,18 @@ JQ-based expression evaluation with built-in variables:
 | Basic | Username/password with secret reference support |
 | Bearer | Token-based with expression or secret reference |
 | Digest | Digest authentication with challenge-response |
-| OAuth2 | Client credentials, password, token-exchange grant types |
+| OAuth2 | Client credentials, password, token-exchange grants; client_secret_basic/post/JWT, private_key_jwt |
 | OIDC | OpenID Connect with same grant type support |
 
 ### Validation
 
-Full validation matching the official Go SDK's struct tag rules:
+Full validation matching the official SDKs' rules (Go struct tags + TypeScript hooks):
 
 - Document name (hostname), version (semver), namespace (hostname)
+- DSL version range check (workflow DSL must satisfy the supported spec range)
+- Duplicate task-name detection across all nested task lists (located by JSON pointer)
 - Mutual exclusivity checks (auth schemes, schedule modes, process types, backoff strategies)
+- `schedule.read` requires `schedule.on`; event read-mode enum validation
 - Format validation (URI, JSON Pointer, ISO 8601 duration, HTTP methods, pull policies)
 
 ## Examples
@@ -239,15 +273,21 @@ Full validation matching the official Go SDK's struct tag rules:
 |---------|-------------|
 | [`hello_workflow`](./runtime/examples/hello_workflow.rs) | Parse and run a simple workflow from YAML |
 | [`custom_handler`](./runtime/examples/custom_handler.rs) | Register a custom task type handler |
+| [`typed_custom_handler`](./runtime/examples/typed_custom_handler.rs) | Typed custom task handler with typed input/output |
 | [`secret_workflow`](./runtime/examples/secret_workflow.rs) | Use `MapSecretManager` for secrets in expressions |
+| [`graph_workflow`](./core/examples/graph_workflow.rs) | Build a workflow graph and Mermaid diagram |
 
 Run an example:
 
 ```bash
 cargo run -p swf_runtime --example hello_workflow
+cargo run -p swf_core --example graph_workflow
 ```
 
 ## Running Tests
+
+The workspace contains 1980+ tests ported from the official Java/TypeScript SDK
+test suites plus spec conformance tests.
 
 ```bash
 # All tests
@@ -285,27 +325,32 @@ ServerlessWorkflow-rs/
 
 ## Comparison with Official SDKs
 
-| Feature | Go SDK | Java SDK | Rust SDK |
-|---------|--------|----------|----------|
-| Data models | ✅ | ✅ | ✅ |
-| Serialization (JSON/YAML) | ✅ | ✅ | ✅ |
-| Validation | ✅ | ✅ | ✅ |
-| Builder API | ✅ | ✅ | ✅ |
-| Runtime execution | Partial | ✅ | ✅ |
-| HTTP call | Stub | ✅ | ✅ |
-| Shell execution | — | ✅ | ✅ |
-| OAuth2/OIDC auth | — | ✅ | ✅ |
-| Digest auth | — | ✅ | ✅ |
-| Custom task types | ✅ | — | ✅ |
-| Sub-workflow | — | ✅ | ✅ |
-| CLI tool | — | ✅ | ✅ |
-| Secret manager | — | ✅ | ✅ |
-| JSON Schema validation | — | ✅ | ✅ |
-| Execution listeners | — | ✅ | ✅ |
+| Feature | Go SDK | Java SDK | TypeScript SDK | Rust SDK |
+|---------|--------|----------|----------------|----------|
+| Data models | ✅ | ✅ | ✅ | ✅ |
+| Serialization (JSON/YAML) | ✅ | ✅ | ✅ | ✅ |
+| Validation | ✅ | ✅ | ✅ | ✅ |
+| Builder API | ✅ | ✅ | ✅ | ✅ |
+| Workflow graph | — | — | ✅ | ✅ |
+| Mermaid diagram | — | ✅ | ✅ | ✅ |
+| Runtime execution | Partial | ✅ | — | ✅ |
+| Event-driven schedule (`schedule.on`) | — | ✅ | — | ✅ |
+| Listen correlation (`correlate`) | — | ✅ | — | ✅ |
+| Lifecycle events / suspend-resume-cancel | — | ✅ | — | ✅ |
+| HTTP call | Stub | ✅ | — | ✅ |
+| Shell execution | — | ✅ | — | ✅ |
+| OAuth2/OIDC auth | — | ✅ | — | ✅ |
+| Digest auth | — | ✅ | — | ✅ |
+| Custom task types | ✅ | — | — | ✅ |
+| Sub-workflow | — | ✅ | — | ✅ |
+| CLI tool | — | ✅ | — | ✅ |
+| Secret manager | — | ✅ | — | ✅ |
+| JSON Schema validation | — | ✅ | ✅ | ✅ |
+| Execution listeners | — | ✅ | — | ✅ |
 
 ## Minimum Supported Rust Version (MSRV)
 
-Rust **1.80** or later.
+Rust **1.88** or later.
 
 ## License
 

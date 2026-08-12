@@ -190,6 +190,14 @@ pub struct WorkflowScheduleDefinition {
     /// Gets/sets the events that trigger the workflow execution
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on: Option<EventConsumptionStrategyDefinition>,
+
+    /// Gets/sets how consumed events are read when the workflow is triggered by events.
+    ///
+    /// Supported values are 'data' (reads the event's data), 'envelope' (reads the event's
+    /// envelope, including its context attributes), and 'raw' (reads the event's raw data).
+    /// Defaults to 'data'. Can only be set when `on` is defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
 }
 
 string_constants! {
@@ -334,6 +342,52 @@ mod tests {
     #[test]
     fn test_schedule_roundtrip() {
         let json = r#"{"cron": "0 0 * * *"}"#;
+        let schedule: WorkflowScheduleDefinition = serde_json::from_str(json).unwrap();
+        let serialized = serde_json::to_string(&schedule).unwrap();
+        let deserialized: WorkflowScheduleDefinition = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(schedule, deserialized);
+    }
+
+    #[test]
+    fn test_schedule_on_with_read() {
+        // Spec 1.0.3: schedule.read is a sibling of schedule.on
+        let json = r#"{
+            "on": {"one": {"with": {"type": "com.example.order.created"}}},
+            "read": "envelope"
+        }"#;
+        let schedule: WorkflowScheduleDefinition = serde_json::from_str(json).unwrap();
+        assert!(schedule.on.is_some());
+        assert_eq!(schedule.read, Some("envelope".to_string()));
+    }
+
+    #[test]
+    fn test_schedule_read_values() {
+        for mode in ["data", "envelope", "raw"] {
+            let json = format!(
+                r#"{{"on": {{"one": {{"with": {{"type": "t"}}}}}}, "read": "{}"}}"#,
+                mode
+            );
+            let schedule: WorkflowScheduleDefinition = serde_json::from_str(&json).unwrap();
+            assert_eq!(schedule.read, Some(mode.to_string()));
+        }
+    }
+
+    #[test]
+    fn test_schedule_read_absent_by_default() {
+        let json = r#"{"on": {"one": {"with": {"type": "t"}}}}"#;
+        let schedule: WorkflowScheduleDefinition = serde_json::from_str(json).unwrap();
+        assert!(schedule.read.is_none());
+        // read must not be serialized when absent
+        let serialized = serde_json::to_string(&schedule).unwrap();
+        assert!(!serialized.contains("read"));
+    }
+
+    #[test]
+    fn test_schedule_read_roundtrip() {
+        let json = r#"{
+            "on": {"all": [{"with": {"type": "a"}}, {"with": {"type": "b"}}]},
+            "read": "raw"
+        }"#;
         let schedule: WorkflowScheduleDefinition = serde_json::from_str(json).unwrap();
         let serialized = serde_json::to_string(&schedule).unwrap();
         let deserialized: WorkflowScheduleDefinition = serde_json::from_str(&serialized).unwrap();

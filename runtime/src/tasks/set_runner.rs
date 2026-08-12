@@ -1,4 +1,4 @@
-use crate::error::{WorkflowError, WorkflowResult};
+use crate::error::WorkflowResult;
 use crate::task_runner::{TaskRunner, TaskSupport};
 use crate::tasks::task_name_impl;
 
@@ -34,14 +34,10 @@ impl TaskRunner for SetTaskRunner {
                 Ok(Value::Object(result))
             }
             SetValue::Expression(expr) => {
-                let result = support.eval_jq_expr(expr, &input, &self.name)?;
-                match result {
-                    Value::Object(map) => Ok(Value::Object(map)),
-                    other => Err(WorkflowError::runtime_simple(
-                        format!("expected map output from set expression, got: {}", other),
-                        &self.name,
-                    )),
-                }
+                // Per spec 1.0.3, `set` can be a direct runtime expression whose
+                // evaluated result becomes the task output (any JSON value, not
+                // only a map — e.g. `set: ${ .configuration.color }`).
+                support.eval_jq_expr(expr, &input, &self.name)
             }
         }
     }
@@ -264,6 +260,34 @@ mod tests {
         .unwrap();
         assert_eq!(output["a"], json!(1));
         assert_eq!(output["b"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn test_set_expression_scalar_output() {
+        // Spec 1.0.3 DSL reference example: set: ${ .configuration.color }
+        // A set expression may produce any JSON value, not only a map.
+        let input = json!({"configuration": {"color": "red"}});
+        let output = run_set(
+            "task_scalar",
+            SetValue::Expression("${ .configuration.color }".to_string()),
+            input,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output, json!("red"));
+    }
+
+    #[tokio::test]
+    async fn test_set_expression_array_output() {
+        let input = json!({"values": [1, 2, 3]});
+        let output = run_set(
+            "task_array",
+            SetValue::Expression("${ .values }".to_string()),
+            input,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output, json!([1, 2, 3]));
     }
 
     // --- Go SDK pattern tests ---

@@ -2,6 +2,7 @@ use super::*;
 use crate::models::authentication::*;
 use crate::models::call::*;
 use crate::models::duration::{Duration, OneOfDurationOrIso8601Expression};
+use crate::models::event::{EventConsumptionStrategyDefinition, EventFilterDefinition};
 use crate::models::map::Map;
 use crate::models::resource::ExternalResourceDefinition;
 use crate::models::retry::*;
@@ -913,6 +914,7 @@ fn test_validate_schedule_one_of_single_every() {
         cron: None,
         after: None,
         on: None,
+        read: None,
     };
     let mut result = ValidationResult::new();
     validate_schedule_one_of(&schedule, "schedule", &mut result);
@@ -926,6 +928,7 @@ fn test_validate_schedule_one_of_single_cron() {
         cron: Some("0 0 * * *".to_string()),
         after: None,
         on: None,
+        read: None,
     };
     let mut result = ValidationResult::new();
     validate_schedule_one_of(&schedule, "schedule", &mut result);
@@ -942,6 +945,7 @@ fn test_validate_schedule_one_of_multiple() {
         cron: Some("0 0 * * *".to_string()),
         after: None,
         on: None,
+        read: None,
     };
     let mut result = ValidationResult::new();
     validate_schedule_one_of(&schedule, "schedule", &mut result);
@@ -962,6 +966,7 @@ fn test_validate_schedule_one_of_none() {
         cron: None,
         after: None,
         on: None,
+        read: None,
     };
     let mut result = ValidationResult::new();
     validate_schedule_one_of(&schedule, "schedule", &mut result);
@@ -969,6 +974,84 @@ fn test_validate_schedule_one_of_none() {
         result.is_valid(),
         "empty schedule is valid (not required field)"
     );
+}
+
+// Schedule read validation tests (spec 1.0.3: read requires on, defaults to data)
+
+fn schedule_with_on(read: Option<&str>) -> WorkflowScheduleDefinition {
+    WorkflowScheduleDefinition {
+        every: None,
+        cron: None,
+        after: None,
+        on: Some(EventConsumptionStrategyDefinition {
+            one: Some(EventFilterDefinition {
+                with: Some(
+                    [("type".to_string(), serde_json::json!("com.example.test"))]
+                        .into_iter()
+                        .collect(),
+                ),
+                correlate: None,
+            }),
+            ..Default::default()
+        }),
+        read: read.map(|s| s.to_string()),
+    }
+}
+
+#[test]
+fn test_validate_schedule_read_with_on_is_valid() {
+    for mode in ["data", "envelope", "raw"] {
+        let schedule = schedule_with_on(Some(mode));
+        let mut result = ValidationResult::new();
+        validate_schedule_one_of(&schedule, "schedule", &mut result);
+        assert!(
+            result.is_valid(),
+            "read '{}' with 'on' should be valid",
+            mode
+        );
+    }
+}
+
+#[test]
+fn test_validate_schedule_read_without_on_is_invalid() {
+    // Spec 1.0.3 dependentRequired: read: [on]
+    let schedule = WorkflowScheduleDefinition {
+        every: None,
+        cron: Some("0 0 * * *".to_string()),
+        after: None,
+        on: None,
+        read: Some("data".to_string()),
+    };
+    let mut result = ValidationResult::new();
+    validate_schedule_one_of(&schedule, "schedule", &mut result);
+    assert!(
+        !result.is_valid(),
+        "'read' without 'on' must be considered invalid"
+    );
+    assert!(result.errors.iter().any(|e| e.field == "schedule.read"));
+}
+
+#[test]
+fn test_validate_schedule_read_invalid_value() {
+    let schedule = schedule_with_on(Some("payload"));
+    let mut result = ValidationResult::new();
+    validate_schedule_one_of(&schedule, "schedule", &mut result);
+    assert!(!result.is_valid(), "unknown read value should be invalid");
+    assert!(result
+        .errors
+        .iter()
+        .any(|e| e.rule == ValidationRule::InvalidValue && e.field == "schedule.read"));
+}
+
+#[test]
+fn test_validate_listen_read_invalid_value() {
+    // listen.read uses the same enum as schedule.read
+    let mut result = ValidationResult::new();
+    validate_event_read_mode("payload", "listenTask.listen", &mut result);
+    assert!(!result.is_valid());
+    let mut result = ValidationResult::new();
+    validate_event_read_mode("envelope", "listenTask.listen", &mut result);
+    assert!(result.is_valid());
 }
 
 // ProcessType oneOf validation tests (matching Go SDK's RunTaskConfiguration.UnmarshalJSON)
@@ -1813,4 +1896,190 @@ fn test_validate_set_task_empty_expression() {
     let mut result = ValidationResult::new();
     validate_set_task(&set, "task1", &mut result);
     assert!(!result.is_valid(), "empty set expression should fail");
+}
+
+// === Workflow validation (ported from TS SDK workflow-validation.spec.ts) ===
+
+/// Builds a minimal workflow with the given DSL version and a single set task
+fn workflow_with_dsl(dsl: &str) -> WorkflowDefinition {
+    let yaml = format!(
+        r#"
+document:
+  dsl: '{}'
+  namespace: test
+  name: validation-workflow
+  version: '1.0.0'
+do:
+  - step1:
+      set:
+        foo: bar
+"#,
+        dsl
+    );
+    serde_yaml::from_str(&yaml).unwrap()
+}
+
+#[test]
+fn test_workflow_validation_should_be_valid() {
+    let workflow = workflow_with_dsl(crate::validation::SCHEMA_VERSION);
+    let result = validate_workflow(&workflow);
+    assert!(result.is_valid(), "minimal workflow should be valid");
+}
+
+#[test]
+fn test_workflow_validation_dsl_below_minimum() {
+    // TS: 'should throw with a DSL version below the minimum supported version'
+    let workflow = workflow_with_dsl("0.9.0");
+    let result = validate_workflow(&workflow);
+    assert!(!result.is_valid());
+    let error = result
+        .errors
+        .iter()
+        .find(|e| e.rule == ValidationRule::UnsupportedDslVersion)
+        .expect("unsupported DSL version error");
+    assert_eq!(error.path, "");
+    assert_eq!(error.type_name, "Workflow");
+    assert!(error.message.contains("0.9.0"));
+    assert!(error
+        .message
+        .contains(crate::validation::SUPPORTED_DSL_VERSIONS));
+}
+
+#[test]
+fn test_workflow_validation_dsl_newer_than_schema() {
+    // TS: 'should throw with a DSL version newer than the current schemaVersion'
+    let workflow = workflow_with_dsl("3.0.0");
+    let result = validate_workflow(&workflow);
+    assert!(result
+        .errors
+        .iter()
+        .any(|e| e.rule == ValidationRule::UnsupportedDslVersion));
+}
+
+#[test]
+fn test_workflow_validation_older_supported_dsl() {
+    // TS: 'should be valid with an older DSL version than the current schema but still supported'
+    let workflow = workflow_with_dsl("1.0.0");
+    let result = validate_workflow(&workflow);
+    assert!(result.is_valid());
+}
+
+#[test]
+fn test_workflow_validation_prerelease_within_range_max() {
+    // TS: 'should be valid with a pre-release version within the supported range (maximum)'
+    let workflow = workflow_with_dsl(&format!("{}-alpha", crate::validation::SCHEMA_VERSION));
+    let result = validate_workflow(&workflow);
+    assert!(result.is_valid());
+}
+
+#[test]
+fn test_workflow_validation_prerelease_within_range_min() {
+    // TS: 'should be valid with a version within the supported range (minimum)'
+    let workflow = workflow_with_dsl("1.0.0-alpha");
+    let result = validate_workflow(&workflow);
+    assert!(result.is_valid());
+}
+
+#[test]
+fn test_workflow_validation_prerelease_above_range() {
+    // TS: 'should throw with a pre-release version above the supported range'
+    let workflow = workflow_with_dsl("2.0.0-alpha");
+    let result = validate_workflow(&workflow);
+    assert!(result
+        .errors
+        .iter()
+        .any(|e| e.rule == ValidationRule::UnsupportedDslVersion));
+}
+
+#[test]
+fn test_workflow_validation_duplicate_top_level_task_names() {
+    // TS: 'should throw on duplicate top-level task names'
+    let yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: dup-workflow
+  version: '1.0.0'
+do:
+  - step1:
+      set:
+        foo: bar
+  - step1:
+      set:
+        baz: qux
+"#;
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml).unwrap();
+    let result = validate_workflow(&workflow);
+    assert!(!result.is_valid());
+    let error = result
+        .errors
+        .iter()
+        .find(|e| e.rule == ValidationRule::DuplicatedTaskNames)
+        .expect("duplicate task name error");
+    assert_eq!(error.path, "/do");
+    assert_eq!(error.type_name, "TaskList");
+    assert!(error.message.contains("'step1'"));
+}
+
+#[test]
+fn test_workflow_validation_duplicate_nested_task_names() {
+    // TS: 'should throw on duplicate task names nested within a do task'
+    let yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: dup-nested-workflow
+  version: '1.0.0'
+do:
+  - outer:
+      do:
+        - inner:
+            set:
+              foo: bar
+        - inner:
+            set:
+              baz: qux
+"#;
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml).unwrap();
+    let result = validate_workflow(&workflow);
+    assert!(!result.is_valid());
+    let error = result
+        .errors
+        .iter()
+        .find(|e| e.rule == ValidationRule::DuplicatedTaskNames)
+        .expect("duplicate task name error");
+    // TS: path === '/do/0/outer/do'
+    assert_eq!(error.path, "/do/0/outer/do");
+    assert_eq!(error.type_name, "TaskList");
+}
+
+#[test]
+fn test_workflow_validation_unique_task_names_nested() {
+    // TS: 'should not throw when all task names are unique, including nested'
+    let yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: unique-workflow
+  version: '1.0.0'
+do:
+  - outer:
+      do:
+        - innerA:
+            set:
+              foo: bar
+        - innerB:
+            set:
+              baz: qux
+  - sibling:
+      set:
+        done: true
+"#;
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml).unwrap();
+    let result = validate_workflow(&workflow);
+    assert!(
+        result.is_valid(),
+        "unique names should pass: {:?}",
+        result.errors
+    );
 }

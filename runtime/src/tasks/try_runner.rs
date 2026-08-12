@@ -39,8 +39,39 @@ impl TryTaskRunner {
 #[async_trait::async_trait]
 impl TaskRunner for TryTaskRunner {
     async fn run(&self, input: Value, support: &mut TaskSupport<'_>) -> WorkflowResult<Value> {
+        // When a retry policy with a per-attempt duration limit is configured,
+        // the first attempt is bound by it as well (Java SDK behavior).
+        let first_attempt_limit = self.catch.retry.as_ref().and_then(|retry| {
+            let policy = match retry {
+                OneOfRetryPolicyDefinitionOrReference::Retry(p) => p.as_ref().clone(),
+                OneOfRetryPolicyDefinitionOrReference::Reference(ref_name) => {
+                    Self::resolve_retry_reference(support, ref_name)?
+                }
+            };
+            policy
+                .limit
+                .as_ref()
+                .and_then(|l| l.attempt.as_ref())
+                .and_then(|a| a.duration.as_ref())
+                .map(Self::duration_limit_to_std)
+        });
+
         // Try to execute the tasks
-        match self.try_runner.run(input.clone(), support).await {
+        let first_result = match first_attempt_limit {
+            Some(limit) => {
+                match tokio::time::timeout(limit, self.try_runner.run(input.clone(), support)).await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(WorkflowError::timeout(
+                        format!("task attempt timed out after {:?}", limit),
+                        &self.name,
+                    )),
+                }
+            }
+            None => self.try_runner.run(input.clone(), support).await,
+        };
+
+        match first_result {
             Ok(output) => Ok(output),
             Err(error) => {
                 // WorkflowEnd must always propagate — never caught by try/catch
@@ -210,7 +241,41 @@ impl TryTaskRunner {
             })
             .unwrap_or(1000);
 
+        // Per-attempt duration limit (`limit.attempt.duration`): an attempt
+        // exceeding it is aborted and reported as a timeout error.
+        let attempt_limit = policy
+            .limit
+            .as_ref()
+            .and_then(|l| l.attempt.as_ref())
+            .and_then(|a| a.duration.as_ref())
+            .map(Self::duration_limit_to_std);
+
+        // Overall retry window (`limit.duration`): once elapsed, no further
+        // attempts are made and the last error propagates.
+        let overall_limit = policy
+            .limit
+            .as_ref()
+            .and_then(|l| l.duration.as_ref())
+            .map(Self::duration_limit_to_std);
+        let overall_start = std::time::Instant::now();
+        let mut last_error: Option<WorkflowError> = None;
+
         for attempt in 1..=max_attempts {
+            // Stop retrying once the overall retry window has elapsed
+            if let Some(overall) = overall_limit {
+                if attempt > 1 && overall_start.elapsed() >= overall {
+                    return Err(last_error
+                        .take()
+                        .unwrap_or_else(|| {
+                            WorkflowError::timeout(
+                                format!("retry window of {:?} elapsed", overall),
+                                &self.name,
+                            )
+                        })
+                        .with_retry_count(attempt - 1));
+                }
+            }
+
             // Apply backoff delay (skip first attempt)
             if attempt > 1 {
                 support.set_retry_attempt(attempt);
@@ -218,7 +283,22 @@ impl TryTaskRunner {
                 tokio::time::sleep(Duration::from_millis(backoff_delay)).await;
             }
 
-            match self.try_runner.run(input.clone(), support).await {
+            let attempt_result = match attempt_limit {
+                Some(limit) => {
+                    match tokio::time::timeout(limit, self.try_runner.run(input.clone(), support))
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(WorkflowError::timeout(
+                            format!("task attempt timed out after {:?}", limit),
+                            &self.name,
+                        )),
+                    }
+                }
+                None => self.try_runner.run(input.clone(), support).await,
+            };
+
+            match attempt_result {
                 Ok(output) => return Ok(output),
                 Err(e) => {
                     // Check retry policy's when/except_when conditions against error context
@@ -236,12 +316,27 @@ impl TryTaskRunner {
                     if attempt == max_attempts {
                         return Err(e.with_retry_count(attempt));
                     }
+                    last_error = Some(e);
                     // Continue to next attempt
                 }
             }
         }
 
         Err(WorkflowError::runtime_simple("retry exhausted", &self.name))
+    }
+
+    /// Converts a retry duration limit to a standard duration
+    fn duration_limit_to_std(
+        limit: &swf_core::models::duration::OneOfDurationOrIso8601Expression,
+    ) -> Duration {
+        match limit {
+            swf_core::models::duration::OneOfDurationOrIso8601Expression::Duration(dur) => {
+                crate::utils::duration_to_std(dur)
+            }
+            swf_core::models::duration::OneOfDurationOrIso8601Expression::Iso8601Expression(
+                expr,
+            ) => crate::utils::parse_iso8601_duration(expr).unwrap_or(Duration::ZERO),
+        }
     }
 
     /// Calculates delay with backoff strategy

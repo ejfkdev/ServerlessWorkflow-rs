@@ -5392,8 +5392,36 @@ do:
     assert!(output["workflowId"].is_string());
     let id = output["workflowId"].as_str().unwrap();
     assert!(!id.is_empty(), "workflow ID should not be empty");
-    // UUID v4 format: 8-4-4-4-12 hex chars
-    assert_eq!(id.len(), 36, "workflow ID should be UUID format");
+    // ULID format (Java SDK WorkflowInstanceIdTest): 26 Crockford base32 chars
+    assert_eq!(id.len(), 26, "workflow ID should be ULID format");
+    assert!(
+        id.chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase() && !"ILOU".contains(c)),
+        "workflow ID should use the Crockford base32 alphabet: {}",
+        id
+    );
+}
+
+#[tokio::test]
+async fn test_runner_workflow_instance_ids_are_unique() {
+    // Java SDK WorkflowInstanceIdTest: instance ids are unique across runs
+    let yaml_str = r#"
+document:
+  dsl: '1.0.0'
+  namespace: test
+  name: workflow-id-unique
+  version: '0.1.0'
+do:
+  - checkId:
+      set:
+        workflowId: ${$workflow.id}
+"#;
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..10 {
+        let output = run_workflow_yaml(&yaml_str, json!({})).await.unwrap();
+        let id = output["workflowId"].as_str().unwrap().to_string();
+        assert!(ids.insert(id), "workflow instance ids must be unique");
+    }
 }
 
 #[tokio::test]
@@ -5767,3 +5795,36 @@ async fn test_runner_call_http_digest_secret_expression_auth() {
 
 // === HTTP Call: Output as expression ===
 // Matches Java SDK's call-with-response-output-expr.yaml pattern
+
+// === $task.startedAt descriptor (ported from Java SDK's DateTimeDescriptorTest) ===
+
+#[tokio::test]
+async fn test_runner_task_started_at_iso8601_and_epoch() {
+    let yaml_str = r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: started-at-descriptor
+  version: '0.1.0'
+do:
+  - capture:
+      set:
+        iso: ${$task.startedAt.iso8601}
+        seconds: ${$task.startedAt.epoch.seconds}
+        millis: ${$task.startedAt.epoch.milliseconds}
+"#;
+    let output = run_workflow_yaml(&yaml_str, json!({})).await.unwrap();
+
+    // iso8601 is a parseable RFC3339 timestamp
+    let iso = output["iso"].as_str().expect("iso8601 string");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(iso).is_ok(),
+        "startedAt.iso8601 must be a valid RFC3339 timestamp: {}",
+        iso
+    );
+    // epoch seconds and milliseconds are positive and consistent
+    let seconds = output["seconds"].as_i64().expect("epoch seconds");
+    let millis = output["millis"].as_i64().expect("epoch milliseconds");
+    assert!(seconds > 0);
+    assert!(millis >= seconds * 1000);
+}

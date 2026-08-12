@@ -71,6 +71,18 @@ pub fn validate_schedule_one_of(
         "schedule: only one of 'every', 'cron', 'after', or 'on' must be specified",
         result,
     );
+
+    // Spec 1.0.3: 'read' can only be set when 'on' is defined
+    if let Some(ref read) = schedule.read {
+        if schedule.on.is_none() {
+            result.add_error(
+                &format!("{}.read", prefix),
+                ValidationRule::MutualExclusion,
+                "schedule: 'read' can only be set when 'on' is defined",
+            );
+        }
+        super::enum_validators::validate_event_read_mode(read, prefix, result);
+    }
 }
 
 /// Validates a process type definition for oneOf constraint

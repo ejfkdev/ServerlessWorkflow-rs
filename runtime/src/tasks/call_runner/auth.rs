@@ -306,6 +306,20 @@ async fn fetch_access_token(params: TokenRequestParams, task_name: &str) -> Work
                 request_builder = request_builder.basic_auth(id, Some(""));
             }
         }
+        "client_secret_jwt" | "private_key_jwt" => {
+            // JWT client authentication (RFC 7521/7523): the client proves its
+            // identity with a signed assertion instead of a client secret.
+            if let Some(id) = &params.client_id {
+                form_params.push(("client_id".to_string(), id.clone()));
+            }
+            if let Some(assertion) = &params.assertion {
+                form_params.push((
+                    "client_assertion_type".to_string(),
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_string(),
+                ));
+                form_params.push(("client_assertion".to_string(), assertion.clone()));
+            }
+        }
         _ => {
             // client_secret_post (default): client_id/client_secret in request body
             if let Some(id) = &params.client_id {
@@ -317,9 +331,14 @@ async fn fetch_access_token(params: TokenRequestParams, task_name: &str) -> Work
         }
     }
 
-    // Handle assertion for JWT bearer
-    if let Some(assertion) = &params.assertion {
-        form_params.push(("assertion".to_string(), assertion.clone()));
+    // Handle assertion for JWT bearer grants (when not used for client auth)
+    if !matches!(
+        params.client_auth_method.as_str(),
+        "client_secret_jwt" | "private_key_jwt"
+    ) {
+        if let Some(assertion) = &params.assertion {
+            form_params.push(("assertion".to_string(), assertion.clone()));
+        }
     }
 
     // Send request with appropriate encoding

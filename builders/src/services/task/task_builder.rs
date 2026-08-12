@@ -15,6 +15,11 @@ impl TaskDefinitionBuilder {
     }
 
     task_variant_method!(call, Call, CallFunctionTaskDefinitionBuilder, function: &str);
+    task_variant_method!(call_http, CallHttp, CallHTTPDefinitionBuilder, method: &str, endpoint: &str);
+    task_variant_method!(call_grpc, CallGrpc, CallGRPCDefinitionBuilder, proto_url: &str, service_name: &str, method: &str);
+    task_variant_method!(call_openapi, CallOpenApi, CallOpenAPIDefinitionBuilder, document_url: &str, operation_id: &str);
+    task_variant_method!(call_asyncapi, CallAsyncApi, CallAsyncAPIDefinitionBuilder, document_url: &str);
+    task_variant_method!(call_a2a, CallA2a, CallA2ADefinitionBuilder, method: &str);
     task_variant_method!(do_, Do, DoTaskDefinitionBuilder);
     task_variant_method!(for_, For, ForTaskDefinitionBuilder);
     task_variant_method!(fork, Fork, ForkTaskDefinitionBuilder);
@@ -47,6 +52,11 @@ impl TaskDefinitionBuilder {
         if let Some(builder) = self.builder {
             match builder {
                 TaskBuilderVariant::Call(builder) => builder.build(),
+                TaskBuilderVariant::CallHttp(builder) => builder.build(),
+                TaskBuilderVariant::CallGrpc(builder) => builder.build(),
+                TaskBuilderVariant::CallOpenApi(builder) => builder.build(),
+                TaskBuilderVariant::CallAsyncApi(builder) => builder.build(),
+                TaskBuilderVariant::CallA2a(builder) => builder.build(),
                 TaskBuilderVariant::Do(builder) => builder.build(),
                 TaskBuilderVariant::Emit(builder) => builder.build(),
                 TaskBuilderVariant::For(builder) => builder.build(),
@@ -69,6 +79,16 @@ impl TaskDefinitionBuilder {
 pub(crate) enum TaskBuilderVariant {
     /// Call function task builder.
     Call(Box<CallFunctionTaskDefinitionBuilder>),
+    /// Call HTTP task builder.
+    CallHttp(Box<CallHTTPDefinitionBuilder>),
+    /// Call gRPC task builder.
+    CallGrpc(Box<CallGRPCDefinitionBuilder>),
+    /// Call OpenAPI task builder.
+    CallOpenApi(Box<CallOpenAPIDefinitionBuilder>),
+    /// Call AsyncAPI task builder.
+    CallAsyncApi(Box<CallAsyncAPIDefinitionBuilder>),
+    /// Call A2A task builder.
+    CallA2a(Box<CallA2ADefinitionBuilder>),
     /// Do (sequential) task builder.
     Do(Box<DoTaskDefinitionBuilder>),
     /// Emit event task builder.

@@ -4,9 +4,11 @@ use std::sync::LazyLock;
 
 mod authentication;
 mod document;
+mod dsl_version;
 mod enum_validators;
 mod one_of_validators;
 mod task;
+mod task_list;
 #[cfg(test)]
 mod tests;
 
@@ -16,10 +18,13 @@ pub use authentication::{
     validate_oauth2_auth, validate_oidc_auth,
 };
 pub use document::validate_workflow;
+pub use dsl_version::{
+    is_dsl_version_supported, validate_dsl_version_range, SCHEMA_VERSION, SUPPORTED_DSL_VERSIONS,
+};
 pub use enum_validators::{
     validate_asyncapi_protocol, validate_container_cleanup, validate_container_lifetime,
-    validate_extension_task_type, validate_http_method, validate_http_output,
-    validate_oauth2_client_auth_method, validate_oauth2_grant_type,
+    validate_event_read_mode, validate_extension_task_type, validate_http_method,
+    validate_http_output, validate_oauth2_client_auth_method, validate_oauth2_grant_type,
     validate_oauth2_request_encoding, validate_pull_policy, validate_script_language,
 };
 pub use one_of_validators::{
@@ -29,6 +34,7 @@ pub use one_of_validators::{
 pub use task::{
     validate_set_task, validate_switch_task, validate_task_map, validate_workflow_process,
 };
+pub use task_list::validate_task_list;
 
 /// Represents a validation error
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +45,14 @@ pub struct ValidationError {
     pub rule: ValidationRule,
     /// A human-readable error message
     pub message: String,
+    /// RFC 6901 JSON pointer locating the invalid node within the workflow
+    /// document ('' = the workflow root). Mirrors the TypeScript SDK's
+    /// `WorkflowValidationError.path`.
+    pub path: String,
+    /// The name of the specification type being validated
+    /// (e.g. 'Workflow', 'TaskList'). Mirrors the TypeScript SDK's
+    /// `WorkflowValidationError.typeName`.
+    pub type_name: String,
 }
 
 /// Enumerates the types of validation rules
@@ -51,6 +65,10 @@ pub enum ValidationRule {
     Iso8601Duration,
     MutualExclusion,
     InvalidValue,
+    /// The workflow's DSL version is outside the range supported by this SDK
+    UnsupportedDslVersion,
+    /// A task list contains duplicated task names
+    DuplicatedTaskNames,
     Custom(String),
 }
 
@@ -73,6 +91,27 @@ impl ValidationResult {
             field: field.to_string(),
             rule,
             message: message.to_string(),
+            path: String::new(),
+            type_name: String::new(),
+        });
+    }
+
+    /// Adds an error located at a RFC 6901 JSON pointer within the workflow
+    /// document, tagged with the specification type being validated.
+    pub fn add_error_located(
+        &mut self,
+        field: &str,
+        rule: ValidationRule,
+        message: &str,
+        path: &str,
+        type_name: &str,
+    ) {
+        self.errors.push(ValidationError {
+            field: field.to_string(),
+            rule,
+            message: message.to_string(),
+            path: path.to_string(),
+            type_name: type_name.to_string(),
         });
     }
 
@@ -88,6 +127,8 @@ impl ValidationResult {
                 field: format!("{}.{}", prefix, error.field),
                 rule: error.rule,
                 message: error.message,
+                path: error.path,
+                type_name: error.type_name,
             });
         }
     }

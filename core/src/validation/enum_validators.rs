@@ -3,8 +3,8 @@ use crate::models::authentication::{OAuth2ClientAuthenticationMethod, OAuth2Requ
 use crate::models::call::AsyncApiProtocol;
 use crate::models::task::ContainerLifetimeDefinition;
 use crate::models::task::{
-    ContainerCleanupPolicy, ExtensionTarget, HttpMethod, HttpOutputFormat, OAuth2GrantType,
-    PullPolicy, ScriptLanguage,
+    ContainerCleanupPolicy, EventReadMode, ExtensionTarget, HttpMethod, HttpOutputFormat,
+    OAuth2GrantType, PullPolicy, ScriptLanguage,
 };
 
 /// Helper to validate a string value against a list of allowed enum values.
@@ -176,6 +176,19 @@ pub fn validate_http_method(method: &str, prefix: &str, result: &mut ValidationR
         prefix,
         false,
         true,
+        result,
+    );
+}
+
+/// Validates an event read mode value ('data', 'envelope' or 'raw')
+pub fn validate_event_read_mode(read: &str, prefix: &str, result: &mut ValidationResult) {
+    validate_enum_value(
+        read,
+        EventReadMode::ALL_VALUES,
+        "read",
+        prefix,
+        true,
+        false,
         result,
     );
 }

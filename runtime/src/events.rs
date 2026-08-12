@@ -49,6 +49,22 @@ impl CloudEvent {
         }
         Value::Object(obj)
     }
+
+    /// Reads this event according to the given read mode (spec 1.0.3).
+    ///
+    /// - `data` (default): returns the event's data payload
+    /// - `envelope`: returns the event's envelope including its context attributes
+    /// - `raw`: returns the event's raw serialized form as a string
+    pub fn read_as(&self, mode: &str) -> Value {
+        match mode {
+            swf_core::models::task::constants::EventReadMode::ENVELOPE => self.to_json_value(),
+            swf_core::models::task::constants::EventReadMode::RAW => {
+                Value::String(self.to_json_value().to_string())
+            }
+            // "data" and anything unrecognized defaults to the event's data
+            _ => self.data.clone(),
+        }
+    }
 }
 
 /// A subscription handle that holds a receiver for events

@@ -18,6 +18,10 @@ use std::time::Duration;
 use swf_core::models::task::TaskDefinition;
 use swf_core::models::workflow::WorkflowDefinition;
 
+/// The listener and instance id used to emit suspend/resume/cancel
+/// lifecycle events; populated by the runner once the workflow starts.
+type HandleEventSink = Arc<std::sync::Mutex<Option<(Arc<dyn WorkflowExecutionListener>, String)>>>;
+
 /// A handle to control a running workflow from another task/thread
 ///
 /// Allows suspending and resuming a workflow execution externally.
@@ -25,6 +29,10 @@ use swf_core::models::workflow::WorkflowDefinition;
 #[derive(Clone)]
 pub struct WorkflowHandle {
     suspend_state: SuspendState,
+    cancellation_token: tokio_util::sync::CancellationToken,
+    /// Populated by the runner once the workflow starts: the listener and
+    /// instance id used to emit suspend/resume/cancel lifecycle events.
+    event_sink: HandleEventSink,
 }
 
 /// A handle to a scheduled (recurring) workflow execution
@@ -50,17 +58,41 @@ impl ScheduledWorkflow {
 impl WorkflowHandle {
     /// Suspends the workflow. Returns true if suspended, false if already suspended.
     pub fn suspend(&self) -> bool {
-        self.suspend_state.suspend()
+        let suspended = self.suspend_state.suspend();
+        if suspended {
+            self.emit(|instance_id| WorkflowEvent::WorkflowSuspended { instance_id });
+        }
+        suspended
     }
 
     /// Resumes a suspended workflow. Returns true if resumed, false if not suspended.
     pub fn resume(&self) -> bool {
-        self.suspend_state.resume()
+        let resumed = self.suspend_state.resume();
+        if resumed {
+            self.emit(|instance_id| WorkflowEvent::WorkflowResumed { instance_id });
+        }
+        resumed
+    }
+
+    /// Cancels the workflow: all cooperative wait points are aborted and the
+    /// workflow completes with a cancellation error.
+    pub fn cancel(&self) {
+        if !self.cancellation_token.is_cancelled() {
+            self.cancellation_token.cancel();
+            self.emit(|instance_id| WorkflowEvent::WorkflowCancelled { instance_id });
+        }
     }
 
     /// Checks if the workflow is currently suspended
     pub fn is_suspended(&self) -> bool {
         self.suspend_state.is_suspended()
+    }
+
+    fn emit(&self, make_event: impl FnOnce(String) -> WorkflowEvent) {
+        let guard = self.event_sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((listener, instance_id)) = guard.as_ref() {
+            listener.on_event(&make_event(instance_id.clone()));
+        }
     }
 }
 
@@ -79,6 +111,11 @@ pub struct WorkflowRunner {
     workflow_resolver: Option<Arc<dyn WorkflowResolver>>,
     workflow_call_stack: Option<Vec<String>>,
     runtime_metadata: HashMap<String, Value>,
+    application_id: Option<String>,
+    default_event_source: Option<String>,
+    emit_source_resolver: Option<crate::context::EmitSourceResolver>,
+    cancellation_token: tokio_util::sync::CancellationToken,
+    handle_event_sink: HandleEventSink,
 }
 
 impl WorkflowRunner {
@@ -98,6 +135,11 @@ impl WorkflowRunner {
             workflow_resolver: None,
             workflow_call_stack: None,
             runtime_metadata: HashMap::new(),
+            application_id: None,
+            default_event_source: None,
+            emit_source_resolver: None,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            handle_event_sink: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -116,6 +158,35 @@ impl WorkflowRunner {
     /// Sets the event bus for emit/listen tasks
     pub fn with_event_bus(mut self, bus: SharedEventBus) -> Self {
         self.event_bus = Some(bus);
+        self
+    }
+
+    /// Sets the application identifier used in the computed default source of
+    /// emitted events (`/{appId}/{namespace}/{name}/{version}`), mirroring
+    /// the Java SDK's `WorkflowApplication.withId`.
+    pub fn with_application_id(mut self, id: &str) -> Self {
+        self.application_id = Some(id.to_string());
+        self
+    }
+
+    /// Sets a literal default source for emitted events, overriding the
+    /// computed default (Java SDK's `withDefaultEventSource(URI)`).
+    pub fn with_default_event_source(mut self, source: &str) -> Self {
+        self.default_event_source = Some(source.to_string());
+        self
+    }
+
+    /// Sets a functional default source resolver for emitted events,
+    /// overriding both the literal default and the computed default
+    /// (Java SDK's `withDefaultEventSource(EmitSourceResolver)`).
+    pub fn with_emit_source_resolver(
+        mut self,
+        resolver: impl Fn(&swf_core::models::workflow::WorkflowDefinitionMetadata) -> String
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.emit_source_resolver = Some(std::sync::Arc::new(resolver));
         self
     }
 
@@ -317,24 +388,43 @@ impl WorkflowRunner {
             context.set_workflow_resolver(resolver.clone());
         }
 
+        // Propagate emit source configuration (application id, default source,
+        // functional resolver) for emit tasks
+        if let Some(ref id) = self.application_id {
+            context.set_application_id(id.clone());
+        }
+        if let Some(ref source) = self.default_event_source {
+            context.set_default_event_source(source.clone());
+        }
+        if let Some(ref resolver) = self.emit_source_resolver {
+            context.set_emit_source_resolver(resolver.clone());
+        }
+
+        // Share the runner's cancellation token with the context so that
+        // WorkflowHandle::cancel() aborts all cooperative wait points.
+        context.set_cancellation_token(self.cancellation_token.clone());
+
         // Inherit workflow call stack from parent (for cycle detection in nested workflows)
         if let Some(ref stack) = self.workflow_call_stack {
             context.set_workflow_call_stack(stack.clone());
         }
 
         let instance_id = context.instance_id().to_string();
+
+        // Populate the handle's event sink so suspend/resume/cancel emit
+        // workflow lifecycle events (Java SDK LifeCycleEventsTest parity).
+        if let Some(ref listener) = self.listener {
+            let mut sink = self
+                .handle_event_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *sink = Some((listener.clone(), instance_id.clone()));
+        }
+
         tracing::info!(instance_id = %instance_id, "workflow started");
 
-        // Handle schedule:after — delay before starting
-        if let Some(ref schedule) = self.workflow.schedule {
-            if let Some(ref after_duration) = schedule.after {
-                let duration = crate::utils::duration_to_std(after_duration);
-                if !duration.is_zero() {
-                    context.set_status(StatusPhase::Waiting);
-                    tokio::time::sleep(duration).await;
-                }
-            }
-        }
+        // Note: `schedule.after` re-runs the workflow after completion with a
+        // delay (handled by `schedule()`), so it does not delay this run.
 
         // Process input
         let processed_input = self.process_input(&input, &context)?;
@@ -441,19 +531,75 @@ impl WorkflowRunner {
     pub fn handle(&self) -> WorkflowHandle {
         WorkflowHandle {
             suspend_state: self.suspend_state.clone(),
+            cancellation_token: self.cancellation_token.clone(),
+            event_sink: self.handle_event_sink.clone(),
         }
     }
 
     /// Runs the workflow on a recurring schedule based on the workflow's
-    /// `schedule.every` or `schedule.cron` definition.
+    /// `schedule` definition.
     ///
     /// For `every`: runs the workflow at fixed intervals.
     /// For `cron`: runs the workflow according to the cron expression schedule.
+    /// For `on`: starts a workflow instance when the configured events are consumed
+    /// (spec 1.0.3). The instance input is built from the consumed events according
+    /// to `schedule.read` ('data' by default, 'envelope' or 'raw').
     ///
     /// Returns a `ScheduledWorkflow` that can be cancelled to stop the schedule.
     /// If no schedule is defined, runs once and returns a completed handle.
     pub fn schedule(self, input: Value) -> ScheduledWorkflow {
         if let Some(ref schedule) = self.workflow.schedule {
+            if let Some(ref after_duration) = schedule.after {
+                // `after`: when the workflow completes, run it again after the
+                // specified delay (spec 1.0.3, Java SDK SchedulerListener.addAfter)
+                let delay = crate::utils::duration_to_std(after_duration);
+                let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                let join_handle = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = cancel_rx.changed() => break,
+                            result = self.run(input.clone()) => {
+                                let _ = result;
+                            }
+                        }
+                        tokio::select! {
+                            _ = cancel_rx.changed() => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                });
+                return ScheduledWorkflow {
+                    join_handle,
+                    cancel_tx,
+                };
+            }
+            if let Some(ref strategy) = schedule.on {
+                // Event-driven scheduling (spec 1.0.3 schedule.on)
+                let Some(bus) = self.event_bus.clone() else {
+                    eprintln!(
+                        "schedule.on requires an event bus, but none was configured; \
+                         the workflow will not be triggered by events"
+                    );
+                    let (cancel_tx, _) = tokio::sync::watch::channel(false);
+                    return ScheduledWorkflow {
+                        join_handle: tokio::spawn(async {}),
+                        cancel_tx,
+                    };
+                };
+                let strategy = strategy.clone();
+                let read_mode = schedule.read.clone().unwrap_or_else(|| {
+                    swf_core::models::task::constants::EventReadMode::DATA.to_string()
+                });
+                let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                let join_handle = tokio::spawn(async move {
+                    Self::run_event_driven_schedule(self, strategy, read_mode, bus, &mut cancel_rx)
+                        .await;
+                });
+                return ScheduledWorkflow {
+                    join_handle,
+                    cancel_tx,
+                };
+            }
             if let Some(ref every_duration) = schedule.every {
                 let interval = crate::utils::duration_to_std(every_duration);
                 let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -516,7 +662,7 @@ impl WorkflowRunner {
                     cancel_tx,
                 };
             }
-            // after/on: run once (event-based scheduling not yet supported)
+            // (every, cron, on and after are all handled above)
         }
 
         // No schedule or non-recurring: run once
@@ -528,6 +674,79 @@ impl WorkflowRunner {
             join_handle,
             cancel_tx,
         }
+    }
+
+    /// Event-driven schedule loop (spec 1.0.3 `schedule.on`).
+    ///
+    /// - `one`/`any` strategies: every matching event starts a new workflow instance.
+    /// - `all` strategy: once every filter has been satisfied, one workflow instance
+    ///   is started with all the consumed events, then consumption resumes.
+    ///
+    /// The instance input is an array with one entry per consumed event, each read
+    /// according to the configured read mode (default 'data').
+    async fn run_event_driven_schedule(
+        self,
+        strategy: swf_core::models::event::EventConsumptionStrategyDefinition,
+        read_mode: String,
+        bus: crate::events::SharedEventBus,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) {
+        use crate::event_matching::{event_matches_filter, is_lifecycle_event};
+
+        let mut subscription = bus.subscribe_all().await;
+        let is_all = strategy.all.is_some();
+        let mut consumed: Vec<crate::events::CloudEvent> = Vec::new();
+        // No workflow context exists at schedule level, so no variables are available
+        let vars: HashMap<String, Value> = HashMap::new();
+
+        loop {
+            tokio::select! {
+                event = bus.recv(&mut subscription) => {
+                    let Some(event) = event else {
+                        break; // event bus closed
+                    };
+                    if is_lifecycle_event(&event) {
+                        continue;
+                    }
+                    if is_all {
+                        // Accumulate events matching any of the filters; trigger once
+                        // every filter in `all` has been satisfied at least once.
+                        let filters = strategy.all.as_ref().expect("checked above");
+                        if filters.iter().any(|f| event_matches_filter(&event, f, &vars)) {
+                            consumed.push(event);
+                        }
+                        if crate::event_matching::is_strategy_satisfied(&strategy, &consumed, &vars) {
+                            let input = Self::events_to_schedule_input(&consumed, &read_mode);
+                            consumed.clear();
+                            let _ = self.run(input).await;
+                        }
+                    } else {
+                        // one/any: each matching event starts its own instance
+                        let matches = match (&strategy.one, &strategy.any) {
+                            (Some(filter), _) => event_matches_filter(&event, filter, &vars),
+                            (None, Some(filters)) => filters
+                                .iter()
+                                .any(|f| event_matches_filter(&event, f, &vars)),
+                            (None, None) => true,
+                        };
+                        if matches {
+                            let input =
+                                Self::events_to_schedule_input(std::slice::from_ref(&event), &read_mode);
+                            let _ = self.run(input).await;
+                        }
+                    }
+                }
+                _ = cancel_rx.changed() => {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Builds the input for an event-triggered workflow instance: an array with one
+    /// entry per consumed event, each read according to the schedule's read mode.
+    fn events_to_schedule_input(events: &[crate::events::CloudEvent], read_mode: &str) -> Value {
+        Value::Array(events.iter().map(|e| e.read_as(read_mode)).collect())
     }
 
     /// Resolves the workflow-level timeout duration, if configured

@@ -4,6 +4,7 @@
 #[macro_use]
 mod macros;
 
+pub mod graph;
 pub mod models;
 pub mod validation;
 

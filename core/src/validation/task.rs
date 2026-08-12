@@ -59,6 +59,9 @@ pub(crate) fn validate_task(task: &TaskDefinition, prefix: &str, result: &mut Va
         }
         TaskDefinition::Listen(listen) => {
             validate_common_fields(&listen.common, prefix, result);
+            if let Some(ref read) = listen.listen.read {
+                validate_event_read_mode(read, &format!("{}.listen", prefix), result);
+            }
         }
         TaskDefinition::Raise(raise) => {
             validate_common_fields(&raise.common, prefix, result);

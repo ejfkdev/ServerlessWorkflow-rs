@@ -229,3 +229,199 @@ do:
 }
 
 // === Secret missing error test ===
+
+// === Emit source resolution (ported from Java SDK's EmitExecutorTest) ===
+
+const APP_ID: &str = "test-app";
+
+/// Builds a workflow with a single emit task of the given type
+fn emit_workflow(name: &str, event_type: Option<&str>) -> WorkflowDefinition {
+    let with = match event_type {
+        Some(t) => format!("type: {}", t),
+        None => "data:\n              message: no-type".to_string(),
+    };
+    let yaml = format!(
+        r#"
+document:
+  dsl: '1.0.3'
+  namespace: test
+  name: {}
+  version: '0.1.0'
+do:
+  - emitEvent:
+      emit:
+        event:
+          with:
+            {}
+"#,
+        name, with
+    );
+    serde_yaml::from_str(&yaml).unwrap()
+}
+
+/// Runs an emit workflow wired to an in-memory bus and returns the emitted events
+async fn run_emit_and_collect(
+    workflow: WorkflowDefinition,
+    configure: impl FnOnce(crate::runner::WorkflowRunner) -> crate::runner::WorkflowRunner,
+) -> Vec<crate::events::CloudEvent> {
+    use crate::events::{EventBus, InMemoryEventBus};
+
+    let bus = Arc::new(InMemoryEventBus::new());
+    let mut subscription = bus.subscribe_all().await;
+    let runner = configure(
+        WorkflowRunner::new(workflow)
+            .unwrap()
+            .with_event_bus(bus.clone()),
+    );
+    runner.run(json!({})).await.unwrap();
+    // Give the publish a moment to propagate, then drain the subscription
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let mut events = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout(
+        std::time::Duration::from_millis(5),
+        bus.recv(&mut subscription),
+    )
+    .await
+    {
+        if !crate::event_matching::is_lifecycle_event(&event) {
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[tokio::test]
+async fn test_emit_missing_type_fails() {
+    // Java EmitExecutorTest.whenMissingType_throwsIllegalArgumentException
+    let workflow = emit_workflow("emit-no-type", None);
+    let bus = Arc::new(crate::events::InMemoryEventBus::new());
+    let runner = WorkflowRunner::new(workflow).unwrap().with_event_bus(bus);
+    let error = runner.run(json!({})).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Type is required for emitting events"),
+        "unexpected error: {}",
+        error
+    );
+}
+
+#[tokio::test]
+async fn test_emit_type_only_default_source() {
+    // Java EmitExecutorTest.whenTypeOnly_sourceCombinesApplicationIdAndDefinitionId
+    let workflow = emit_workflow("emit-source-resolver", Some("org.example.event"));
+    let events = run_emit_and_collect(workflow, |runner| runner.with_application_id(APP_ID)).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "org.example.event");
+    assert_eq!(
+        events[0].source.as_deref(),
+        Some("/test-app/test/emit-source-resolver/0.1.0")
+    );
+}
+
+#[tokio::test]
+async fn test_emit_app_default_source_overrides_computed() {
+    // Java EmitExecutorTest.whenAppHasDefaultEventSource_itOverridesCalculatedDefault
+    let workflow = emit_workflow("emit-app-default", Some("org.example.event"));
+    let events = run_emit_and_collect(workflow, |runner| {
+        runner
+            .with_application_id(APP_ID)
+            .with_default_event_source("my.custom.source")
+    })
+    .await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].source.as_deref(), Some("my.custom.source"));
+}
+
+#[tokio::test]
+async fn test_emit_explicit_source_takes_precedence() {
+    // Java EmitExecutorTest.whenExplicitSourceInEventDefinition_itTakesPrecedenceOverAllDefaults
+    let yaml = r#"
+document:
+  dsl: '1.0.3'
+  namespace: my.ns
+  name: emit-explicit-source
+  version: '1.2.3'
+do:
+  - emitEvent:
+      emit:
+        event:
+          with:
+            type: org.example.event
+            source: explicit/source
+"#;
+    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml).unwrap();
+    let events = run_emit_and_collect(workflow, |runner| {
+        runner
+            .with_default_event_source("app.source")
+            .with_emit_source_resolver(|doc| format!("apps/{}", doc.name))
+    })
+    .await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].source.as_deref(), Some("explicit/source"));
+}
+
+#[tokio::test]
+async fn test_emit_source_resolver_from_workflow_context() {
+    // Java EmitExecutorTest.whenDefaultEventSourceIsResolver_uriIsResolvedFromWorkflowContext
+    let workflow = emit_workflow("emit-resolver-default", Some("org.example.event"));
+    let events = run_emit_and_collect(workflow, |runner| {
+        runner.with_emit_source_resolver(|doc| format!("apps/{}", doc.name))
+    })
+    .await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].source.as_deref(),
+        Some("apps/emit-resolver-default")
+    );
+}
+
+#[tokio::test]
+async fn test_emit_default_source_from_yaml() {
+    // Java EmitExecutorTest.whenWorkflowIsLoadedFromYaml_sourceCombinesApplicationIdAndDefinitionId
+    let yaml_str = std::fs::read_to_string(testdata("emit_default_source.yaml")).unwrap();
+    let workflow: WorkflowDefinition = serde_yaml::from_str(&yaml_str).unwrap();
+    let events = run_emit_and_collect(workflow, |runner| runner.with_application_id(APP_ID)).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "com.test.default.source");
+    assert_eq!(
+        events[0].source.as_deref(),
+        Some("/test-app/test/emit-default-source/0.1.0")
+    );
+    // CloudEvent mandatory metadata is populated
+    assert!(events[0].attributes.contains_key("time"));
+    let id = events[0].attributes.get("id").and_then(|v| v.as_str());
+    assert!(id.is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn test_emit_time_defaults_to_now() {
+    // Java EmitExecutorTest.whenTimeIsNotSpecified_defaultsToNow
+    let workflow = emit_workflow("emit-time-default", Some("org.example.event"));
+    let before = chrono::Utc::now();
+    let events = run_emit_and_collect(workflow, |runner| runner).await;
+    let after = chrono::Utc::now();
+    assert_eq!(events.len(), 1);
+    let time = events[0]
+        .attributes
+        .get("time")
+        .and_then(|v| v.as_str())
+        .expect("time attribute");
+    let parsed = chrono::DateTime::parse_from_rfc3339(time).expect("valid RFC3339 time");
+    assert!(parsed >= before - chrono::Duration::seconds(1));
+    assert!(parsed <= after + chrono::Duration::seconds(1));
+}
+
+#[tokio::test]
+async fn test_emit_id_auto_generated() {
+    // Java EmitExecutorTest.whenIdIsNotSpecified_autoGeneratedIdIsSet
+    let workflow = emit_workflow("emit-id-default", Some("org.example.event"));
+    let events = run_emit_and_collect(workflow, |runner| runner).await;
+    assert_eq!(events.len(), 1);
+    let id = events[0]
+        .attributes
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("id attribute");
+    assert!(!id.is_empty());
+}
