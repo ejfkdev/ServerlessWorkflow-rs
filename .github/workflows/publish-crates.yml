@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "Publishing swf-core $VERSION"
-          if cargo search --limit 1 swf-core 2>/dev/null | grep -q "swf-core = \"$VERSION\""; then
+          if curl -sf -H "Accept: application/json" "https://index.crates.io/sw/f-/swf-core" | grep -q "\"vers\":\"$VERSION\""; then
             echo "swf-core $VERSION is already published, skipping"
           elif ! output=$(cargo publish -p swf-core --registry crates-io --allow-dirty 2>&1); then
             echo "$output"
@@ -46,8 +46,8 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           for i in {1..60}; do
-            if cargo search --limit 1 swf-core 2>/dev/null | grep -q "swf-core = \"$VERSION\""; then
-              echo "swf-core $VERSION is available in the local index"
+            if curl -sf -H "Accept: application/json" "https://index.crates.io/sw/f-/swf-core" | grep -q "\"vers\":\"$VERSION\""; then
+              echo "swf-core $VERSION is available in the crates.io index"
               exit 0
             fi
             echo "Waiting for index sync... ($i/60)"
@@ -70,7 +70,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "Publishing swf-builders $VERSION"
-          if cargo search --limit 1 swf-builders 2>/dev/null | grep -q "swf-builders = \"$VERSION\""; then
+          if curl -sf -H "Accept: application/json" "https://index.crates.io/sw/f-/swf-builders" | grep -q "\"vers\":\"$VERSION\""; then
             echo "swf-builders $VERSION is already published, skipping"
           elif ! output=$(cargo publish -p swf-builders --registry crates-io --allow-dirty 2>&1); then
             echo "$output"
@@ -89,8 +89,8 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           for i in {1..60}; do
-            if cargo search --limit 1 swf-builders 2>/dev/null | grep -q "swf-builders = \"$VERSION\""; then
-              echo "swf-builders $VERSION is available in the local index"
+            if curl -sf -H "Accept: application/json" "https://index.crates.io/sw/f-/swf-builders" | grep -q "\"vers\":\"$VERSION\""; then
+              echo "swf-builders $VERSION is available in the crates.io index"
               exit 0
             fi
             echo "Waiting for index sync... ($i/60)"
@@ -113,7 +113,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "Publishing swf-runtime $VERSION"
-          if cargo search --limit 1 swf-runtime 2>/dev/null | grep -q "swf-runtime = \"$VERSION\""; then
+          if curl -sf -H "Accept: application/json" "https://index.crates.io/sw/f-/swf-runtime" | grep -q "\"vers\":\"$VERSION\""; then
             echo "swf-runtime $VERSION is already published, skipping"
           elif ! output=$(cargo publish -p swf-runtime --registry crates-io --allow-dirty 2>&1); then
             echo "$output"
@@ -132,8 +132,8 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           for i in {1..60}; do
-            if cargo search --limit 1 swf-runtime 2>/dev/null | grep -q "swf-runtime = \"$VERSION\""; then
-              echo "swf-runtime $VERSION is available in the local index"
+            if curl -sf -H "Accept: application/json" "https://index.crates.io/sw/f-/swf-runtime" | grep -q "\"vers\":\"$VERSION\""; then
+              echo "swf-runtime $VERSION is available in the crates.io index"
               exit 0
             fi
             echo "Waiting for index sync... ($i/60)"
@@ -156,7 +156,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "Publishing swf-cli $VERSION"
-          if cargo search --limit 1 swf-cli 2>/dev/null | grep -q "swf-cli = \"$VERSION\""; then
+          if curl -sf -H "Accept: application/json" "https://index.crates.io/sw/f-/swf-cli" | grep -q "\"vers\":\"$VERSION\""; then
             echo "swf-cli $VERSION is already published, skipping"
           elif ! output=$(cargo publish -p swf-cli --registry crates-io --allow-dirty 2>&1); then
             echo "$output"
